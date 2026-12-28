@@ -42,10 +42,13 @@ async def _authorize() -> int:
             print("ERROR: Loaded account is a bot, not a personal account.", file=sys.stderr)
             return 3
         print(f"Success! Authorized personal account ID: {me.id} (username: {getattr(me, 'username', None) or 'none'})")
-        preflight = await verify_destinations(client, settings, logging.getLogger("auth_login"))
+        required_ok, preflight = await verify_destinations(client, settings, logging.getLogger("auth_login"))
         print("Destination preflight check:")
-        for label, status in preflight.items():
-            print(f"  - {label}: {status}")
+        for label, info in preflight.items():
+            print(f"  - {label} ({info['tier']}): {info['status']}")
+        if not required_ok:
+            print("ERROR: One or more REQUIRED destinations could not be resolved.", file=sys.stderr)
+            return 4
     finally:
         await client.disconnect()
 

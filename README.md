@@ -234,6 +234,47 @@ sudo systemctl start telegram-monitor.service
 
 ---
 
+## 9. Reliability, Preflight & Backup Strategy
+
+### Persistent message cursor & catch-up buffering
+- `sync_state` stores `last_message_id` for `TASK_GROUP_ID`.
+- Message processing is **serialized** under an `asyncio.Lock` and the cursor only advances **after** processing and database persistence finish without raising an exception.
+- On connect/reconnect, the live `NewMessage` handler is registered **before** historical catch-up starts. Messages arriving during catch-up are buffered by `LiveCatchupCoordinator`, deduplicated by `message_id`, and drained in ascending order so there are no gaps or cursor races.
+- On **first run** (when `last_message_id == 0`), the cursor initializes to the latest existing message ID in the group (or `0` if empty) without replaying stale history.
+
+### Notification retry queue & per-destination statuses
+- `task_deliveries` tracks each destination independently (`NEW_TASK`, `STATUS_GROUP`, `STATUS_CASHIER`). A task's aggregate status in `tasks.processing_status` is:
+  - `NOTIFIED` — all enabled destinations succeeded
+  - `PARTIALLY_NOTIFIED` — at least one succeeded and at least one failed
+  - `NOTIFICATION_FAILED` — all enabled destinations failed
+- Failed sends are persisted in `notification_queue` (surviving restarts), deduplicated for active `(task_id, destination, notification_type)` entries, and retried safely using an `asyncio.Lock` plus atomic SQLite `PROCESSING` claiming (`reset_stuck_processing_retries()` runs on startup).
+- Exhausted retries move to `DEAD`, log a `CRITICAL` event, send a best-effort owner alert (unless the dead destination is the owner alert chat itself), and can be inspected with:
+  ```bash
+  /opt/telegram-task-monitor/venv/bin/python -m app.main --dead-letter-report
+  ```
+
+### Destination preflight checks & exit codes
+Both `scripts/auth_login.py` and daemon startup call `verify_destinations()`:
+- **Required destinations:** `TASK_GROUP_ID`, `NOTIFICATION_CHAT_ID` — failure stops with exit code **`4`**.
+- **Optional (enabled reporting) destinations:** `GROUP_STATUS_CHAT_ID` (when `ENABLE_GROUP_STATUS_NOTIFICATIONS=true`), `CASHIER_CHAT_ID` (when `ENABLE_CASHIER_NOTIFICATIONS=true`) — verified and logged as warnings if unreachable.
+
+Daemon exit codes:
+- `0` — clean shutdown (or outside `10:00–20:00 Africa/Cairo` operating window)
+- `2` — invalid configuration or SQLite integrity failure
+- `3` — personal Telegram session missing, unauthorized, insecure permissions, or belongs to a bot (`auth_required`)
+- `4` — required Telegram destination failed preflight (`preflight_failed`)
+
+### Boot behavior & daily SQLite backups
+- `telegram-monitor.service` is enabled at boot so a **daytime VPS reboot** immediately resumes monitoring; an off-hours reboot checks Cairo time and exits `0` cleanly.
+- `telegram-monitor-backup.timer` runs `/opt/telegram-task-monitor/scripts/backup_db.sh` daily at **8:15 PM `Africa/Cairo`** (`Persistent=true`). It uses online `sqlite3 .backup`, verifies `PRAGMA integrity_check`, restricts permissions to `0600`, and retains up to `KEEP_COUNT` (default `14`) files / `KEEP_DAYS` (default `14`) days.
+- **Off-VPS backup strategy:** Local backups on the VPS do **not** protect against VPS loss or Oracle Always Free reclamation. Periodically pull encrypted backups off the server from your computer:
+  ```bash
+  scp -i /path/to/your_key.pem ubuntu@YOUR_VPS_PUBLIC_IP:~/.local/share/telegram-task-monitor/backups/tasks-*.db ./local-backups/
+  ```
+  (Or configure `rclone` / an encrypted object-storage sync targeting a separate location you control.)
+
+---
+
 ## 10. Troubleshooting Common Failures
 
 | Symptom | Cause | Fix |

@@ -112,27 +112,31 @@ async def verify_destinations(
     client: TelegramClient,
     settings: Settings,
     logger: logging.Logger,
-) -> dict[str, str]:
+) -> tuple[bool, dict[str, dict[str, str]]]:
     """Preflight-resolve all configured Telegram chat destinations (refreshing dialogs once if needed).
 
-    Returns a mapping of destination_label -> "ok" | "error: <detail>".
+    Distinguishes REQUIRED destinations (TASK_GROUP_ID, NOTIFICATION_CHAT_ID) from
+    OPTIONAL enabled reporting destinations (GROUP_STATUS_CHAT_ID, CASHIER_CHAT_ID).
+
+    Returns (required_ok, details) where details maps label -> {"tier": ..., "status": ...}.
     """
-    targets: list[tuple[str, int | str]] = [
-        ("TASK_GROUP_ID", settings.task_group_id),
-        ("NOTIFICATION_CHAT_ID", settings.notification_chat_id),
+    targets: list[tuple[str, int | str, str]] = [
+        ("TASK_GROUP_ID", settings.task_group_id, "required"),
+        ("NOTIFICATION_CHAT_ID", settings.notification_chat_id, "required"),
     ]
     if settings.enable_group_status_notifications and settings.group_status_chat_id is not None:
-        targets.append(("GROUP_STATUS_CHAT_ID", settings.group_status_chat_id))
+        targets.append(("GROUP_STATUS_CHAT_ID", settings.group_status_chat_id, "optional"))
     if settings.enable_cashier_notifications and settings.cashier_chat_id is not None:
-        targets.append(("CASHIER_CHAT_ID", settings.cashier_chat_id))
+        targets.append(("CASHIER_CHAT_ID", settings.cashier_chat_id, "optional"))
 
     dialogs_loaded = False
-    results: dict[str, str] = {}
+    details: dict[str, dict[str, str]] = {}
+    required_ok = True
 
-    for label, target in targets:
+    for label, target, tier in targets:
         try:
             await client.get_input_entity(target)
-            results[label] = "ok"
+            details[label] = {"tier": tier, "status": "ok"}
             continue
         except Exception as first_exc:
             if not dialogs_loaded:
@@ -140,23 +144,32 @@ async def verify_destinations(
                     await client.get_dialogs()
                     dialogs_loaded = True
                 except Exception as dlg_exc:
-                    results[label] = f"error: failed loading dialogs: {dlg_exc}"
-                    log_event(logger, logging.ERROR, "Failed refreshing dialogs", error=str(dlg_exc))
+                    err = f"error: failed loading dialogs: {dlg_exc}"
+                    details[label] = {"tier": tier, "status": err}
+                    if tier == "required":
+                        required_ok = False
+                    log_event(logger, logging.ERROR, "Failed refreshing dialogs", tier=tier, error=str(dlg_exc))
                     continue
             try:
                 await client.get_input_entity(target)
-                results[label] = "ok"
+                details[label] = {"tier": tier, "status": "ok"}
             except Exception as second_exc:
                 err = f"{type(second_exc).__name__}: {second_exc}"
-                results[label] = f"error: {err}"
+                details[label] = {"tier": tier, "status": f"error: {err}"}
+                if tier == "required":
+                    required_ok = False
+                    level = logging.CRITICAL
+                else:
+                    level = logging.WARNING
                 log_event(
                     logger,
-                    logging.ERROR,
+                    level,
                     "Destination preflight resolution failed",
                     label=label,
+                    tier=tier,
                     target=str(target),
                     error=err,
                     initial_error=str(first_exc),
                 )
 
-    return results
+    return required_ok, details

@@ -41,14 +41,17 @@ sudo cp "${APP_DIR}/deployment/telegram-monitor.service" /etc/systemd/system/
 sudo cp "${APP_DIR}/deployment/telegram-monitor-start.timer" /etc/systemd/system/
 sudo cp "${APP_DIR}/deployment/telegram-monitor-stop.service" /etc/systemd/system/
 sudo cp "${APP_DIR}/deployment/telegram-monitor-stop.timer" /etc/systemd/system/
+sudo cp "${APP_DIR}/deployment/telegram-monitor-backup.service" /etc/systemd/system/
+sudo cp "${APP_DIR}/deployment/telegram-monitor-backup.timer" /etc/systemd/system/
 sudo systemctl daemon-reload
 
-echo "==> Enabling boot recovery and daily schedule timers (10:00 AM - 8:00 PM Africa/Cairo)..."
+echo "==> Enabling boot recovery, daily schedule timers, and backup timer (Africa/Cairo)..."
 # Enabling the service ensures a daytime VPS reboot resumes immediately;
 # outside 10:00-20:00 Africa/Cairo, app.main checks the window and exits 0 cleanly.
 sudo systemctl enable telegram-monitor.service
 sudo systemctl enable --now telegram-monitor-start.timer
 sudo systemctl enable --now telegram-monitor-stop.timer
+sudo systemctl enable --now telegram-monitor-backup.timer
 
 echo "==> Deployment complete!"
 echo "Check timers with: systemctl list-timers 'telegram-monitor*'"

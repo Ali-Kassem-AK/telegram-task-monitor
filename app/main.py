@@ -18,7 +18,7 @@ from app.admin_detector import AdminDetector
 from app.config import ConfigError, Settings, load_settings
 from app.database import TaskDatabase
 from app.logging_config import configure_logging, log_event
-from app.message_listener import MessageProcessor, handle_telethon_event
+from app.message_listener import LiveCatchupCoordinator, MessageProcessor, handle_telethon_event
 from app.notifications import NotificationService
 from app.scheduler import ScheduleWindow
 from app.telegram_client import (
@@ -117,6 +117,50 @@ def run_health_check(settings: Settings, *, now: datetime | None = None) -> int:
     return 0 if healthy else 1
 
 
+def run_dead_letter_report(settings: Settings) -> int:
+    """Print exhausted (DEAD) notification queue entries as JSON."""
+    if not settings.sqlite_db_path.exists():
+        print(json.dumps({"dead_letter_count": 0, "items": [], "note": "database_not_found"}, indent=2))
+        return 0
+    db = TaskDatabase(settings.sqlite_db_path)
+    try:
+        db.connect()
+        items = db.list_dead_letter_notifications()
+        print(json.dumps({"dead_letter_count": len(items), "items": items}, indent=2))
+        return 0
+    finally:
+        db.close()
+
+
+async def initialize_cursor_if_unset(
+    *,
+    client: Any,
+    settings: Settings,
+    database: TaskDatabase,
+    logger: logging.Logger,
+) -> int:
+    """On first run (cursor == 0), initialize sync_state to the latest existing group message ID."""
+    last_id = database.get_last_message_id(settings.task_group_id)
+    if last_id > 0:
+        return last_id
+
+    latest_id = 0
+    async for msg in client.iter_messages(settings.task_group_id, limit=1):
+        latest_id = int(getattr(msg, "id", 0))
+        break
+
+    if latest_id > 0:
+        database.update_last_message_id(settings.task_group_id, latest_id)
+    log_event(
+        logger,
+        logging.INFO,
+        "Initialized first-run message cursor at current group tip",
+        chat_id=settings.task_group_id,
+        initialized_cursor=latest_id,
+    )
+    return latest_id
+
+
 async def recover_missed_messages(
     *,
     client: Any,
@@ -125,14 +169,18 @@ async def recover_missed_messages(
     processor: MessageProcessor,
     logger: logging.Logger,
 ) -> int:
-    """Fetch and process messages missed since the persisted last_message_id cursor."""
+    """Fetch and process messages missed since the persisted last_message_id cursor.
+
+    Messages are processed strictly in ascending ID order. If a message raises an
+    exception, catch-up stops immediately without advancing past the failing message.
+    """
     last_id = database.get_last_message_id(settings.task_group_id)
     if last_id <= 0:
-        log_event(
-            logger,
-            logging.INFO,
-            "No prior message cursor found; starting live monitoring from current tip",
-            chat_id=settings.task_group_id,
+        await initialize_cursor_if_unset(
+            client=client,
+            settings=settings,
+            database=database,
+            logger=logger,
         )
         return 0
 
@@ -258,6 +306,9 @@ async def run_monitor(settings: Settings) -> int:
         log_event(logger, logging.CRITICAL, "SQLite integrity check failed on startup", detail=detail)
         database.close()
         return 2
+    reset_count = database.reset_stuck_processing_retries()
+    if reset_count > 0:
+        log_event(logger, logging.WARNING, "Reset stuck PROCESSING retries to PENDING", count=reset_count)
     log_event(logger, logging.INFO, "SQLite database ready", path=str(settings.sqlite_db_path), integrity=detail)
 
     admin_detector = AdminDetector(
@@ -303,8 +354,19 @@ async def run_monitor(settings: Settings) -> int:
                 attempt = 0
 
                 # Preflight check on all configured Telegram destinations
-                preflight = await verify_destinations(client, settings, logger)
-                log_event(logger, logging.INFO, "Destination preflight results", results=preflight)
+                required_ok, preflight = await verify_destinations(client, settings, logger)
+                log_event(
+                    logger,
+                    logging.INFO if required_ok else logging.CRITICAL,
+                    "Destination preflight results",
+                    required_ok=required_ok,
+                    results=preflight,
+                )
+                if not required_ok:
+                    client_state["connected"] = False
+                    write_heartbeat(settings.heartbeat_path, status="preflight_failed", connected=False)
+                    exit_code = 4
+                    break
 
                 notifications = NotificationService(
                     sender=client,
@@ -318,6 +380,20 @@ async def run_monitor(settings: Settings) -> int:
                     notifications=notifications,
                     logger=logger,
                 )
+                coordinator = LiveCatchupCoordinator(processor=processor, logger=logger)
+
+                # Register live update handler BEFORE starting historical catch-up so zero messages are lost
+                @client.on(events.NewMessage(chats=[settings.task_group_id]))
+                async def _on_new_message(event: events.NewMessage.Event) -> None:
+                    try:
+                        await handle_telethon_event(event, coordinator)
+                    except Exception as exc:
+                        log_event(
+                            logger,
+                            logging.ERROR,
+                            "Unhandled error processing message",
+                            error=f"{type(exc).__name__}: {exc}",
+                        )
 
                 # Catch up any messages missed while offline or during restart
                 await recover_missed_messages(
@@ -327,18 +403,7 @@ async def run_monitor(settings: Settings) -> int:
                     processor=processor,
                     logger=logger,
                 )
-
-                @client.on(events.NewMessage(chats=[settings.task_group_id]))
-                async def _on_new_message(event: events.NewMessage.Event) -> None:
-                    try:
-                        await handle_telethon_event(event, processor)
-                    except Exception as exc:
-                        log_event(
-                            logger,
-                            logging.ERROR,
-                            "Unhandled error processing message",
-                            error=f"{type(exc).__name__}: {exc}",
-                        )
+                await coordinator.finish_catchup_and_drain()
 
                 retry_task = asyncio.create_task(
                     _retry_queue_loop(stop_event=stop_event, notifications=notifications, logger=logger)
@@ -426,7 +491,7 @@ async def run_monitor(settings: Settings) -> int:
             await heartbeat_task
         except asyncio.CancelledError:
             pass
-        if exit_code != 3:
+        if exit_code not in {3, 4}:
             write_heartbeat(settings.heartbeat_path, status="stopped", connected=False)
         database.close()
         log_event(logger, logging.INFO, "Monitor stopped cleanly", exit_code=exit_code)
@@ -438,6 +503,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Telegram Task Monitor (Personal MTProto Account)")
     parser.add_argument("--env-file", default=None, help="Optional path to .env file")
     parser.add_argument("--health-check", action="store_true", help="Check SQLite integrity and heartbeat")
+    parser.add_argument(
+        "--dead-letter-report",
+        action="store_true",
+        help="Print exhausted (DEAD) notification retry entries as JSON",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -448,6 +518,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.health_check:
         return run_health_check(settings)
+    if args.dead_letter_report:
+        return run_dead_letter_report(settings)
 
     return asyncio.run(run_monitor(settings))
 

@@ -248,11 +248,12 @@ async def test_verify_destinations_refreshes_dialogs_once(tmp_path: Path):
                 raise ValueError("Could not find the input entity")
             return target
 
-    results = await verify_destinations(_FakeClient(), settings, logging.getLogger("test_preflight"))
+    required_ok, results = await verify_destinations(_FakeClient(), settings, logging.getLogger("test_preflight"))
+    assert required_ok is True
     assert calls["dialogs"] == 1
-    assert results["TASK_GROUP_ID"] == "ok"
-    assert results["NOTIFICATION_CHAT_ID"] == "ok"
-    assert results["CASHIER_CHAT_ID"] == "ok"
+    assert results["TASK_GROUP_ID"] == {"tier": "required", "status": "ok"}
+    assert results["NOTIFICATION_CHAT_ID"] == {"tier": "required", "status": "ok"}
+    assert results["CASHIER_CHAT_ID"] == {"tier": "optional", "status": "ok"}
 
 
 def test_health_check_off_hours_and_auth_required(tmp_path: Path, capsys: pytest.CaptureFixture[str]):

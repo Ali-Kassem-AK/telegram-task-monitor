@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Telegram Task Monitor SQLite backup daily at 8:15 PM Africa/Cairo
+
+[Timer]
+OnCalendar=*-*-* 20:15:00 Africa/Cairo
+Persistent=true
+Unit=telegram-monitor-backup.service
+
+[Install]
+WantedBy=timers.target

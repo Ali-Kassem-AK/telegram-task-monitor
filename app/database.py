@@ -377,11 +377,24 @@ class TaskDatabase:
         delay_seconds: int = 30,
         max_attempts: int = 5,
     ) -> int:
-        """Add a failed notification to the persistent retry queue."""
+        """Add a failed notification to the persistent retry queue, avoiding duplicate active entries."""
         conn = self._require_conn()
         now = _utc_now()
         next_retry = _utc_after(delay_seconds)
         with conn:
+            if task_id is not None:
+                existing = conn.execute(
+                    """
+                    SELECT id FROM notification_queue
+                    WHERE task_id = ? AND destination = ? AND notification_type = ?
+                      AND status IN ('PENDING', 'PROCESSING')
+                    ORDER BY id ASC LIMIT 1
+                    """,
+                    (task_id, destination, notification_type),
+                ).fetchone()
+                if existing is not None:
+                    return int(existing["id"])
+
             cursor = conn.execute(
                 """
                 INSERT INTO notification_queue (
@@ -403,6 +416,34 @@ class TaskDatabase:
                 ),
             )
             return int(cursor.lastrowid)
+
+    def reset_stuck_processing_retries(self) -> int:
+        """Reset rows left in PROCESSING state after an abrupt crash/restart back to PENDING."""
+        conn = self._require_conn()
+        with conn:
+            cursor = conn.execute(
+                """
+                UPDATE notification_queue
+                SET status = 'PENDING', updated_at = ?
+                WHERE status = 'PROCESSING'
+                """,
+                (_utc_now(),),
+            )
+            return int(cursor.rowcount)
+
+    def claim_notification_retry(self, queue_id: int) -> bool:
+        """Atomically claim a PENDING retry row so it cannot be processed concurrently."""
+        conn = self._require_conn()
+        with conn:
+            cursor = conn.execute(
+                """
+                UPDATE notification_queue
+                SET status = 'PROCESSING', updated_at = ?
+                WHERE id = ? AND status = 'PENDING'
+                """,
+                (_utc_now(), queue_id),
+            )
+            return cursor.rowcount == 1
 
     def get_due_notification_retries(self, limit: int = 20) -> list[dict[str, Any]]:
         """Fetch PENDING notifications whose next_retry_at is now or in the past."""
@@ -456,6 +497,21 @@ class TaskDatabase:
                 (new_status, attempts, next_retry, error_info, _utc_now(), queue_id),
             )
         return new_status
+
+    def list_dead_letter_notifications(self, limit: int = 50) -> list[dict[str, Any]]:
+        """Return exhausted (DEAD) notifications for alerting and manual review."""
+        conn = self._require_conn()
+        rows = conn.execute(
+            """
+            SELECT id, task_id, destination, notification_type, attempts, max_attempts, last_error, updated_at
+            FROM notification_queue
+            WHERE status = 'DEAD'
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     # --- Audit & notification logs ---
 

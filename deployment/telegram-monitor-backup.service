@@ -1,0 +1,8 @@
+[Unit]
+Description=Daily SQLite backup for Telegram Task Monitor
+
+[Service]
+Type=oneshot
+User=ubuntu
+Group=ubuntu
+ExecStart=/opt/telegram-task-monitor/scripts/backup_db.sh
