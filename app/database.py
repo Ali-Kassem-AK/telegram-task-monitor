@@ -1,10 +1,10 @@
-"""Persistent SQLite storage with transactions, duplicate prevention, and integrity checks."""
+"""Persistent SQLite storage with transactions, duplicate prevention, cursor sync, delivery tracking, and retry queue."""
 
 from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -17,6 +17,7 @@ class TaskStatus(str, Enum):
 
     DETECTED = "DETECTED"
     NOTIFIED = "NOTIFIED"
+    PARTIALLY_NOTIFIED = "PARTIALLY_NOTIFIED"
     DUPLICATE = "DUPLICATE"
     PARSE_ERROR = "PARSE_ERROR"
     NOTIFICATION_FAILED = "NOTIFICATION_FAILED"
@@ -82,9 +83,46 @@ CREATE TABLE IF NOT EXISTS notification_logs (
     FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE SET NULL
 );
 
+CREATE TABLE IF NOT EXISTS sync_state (
+    chat_id INTEGER PRIMARY KEY,
+    last_message_id INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS task_deliveries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id INTEGER NOT NULL,
+    destination TEXT NOT NULL,
+    notification_type TEXT NOT NULL,
+    status TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    updated_at TEXT NOT NULL,
+    UNIQUE(task_id, destination, notification_type),
+    FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS notification_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id INTEGER,
+    destination TEXT NOT NULL,
+    notification_type TEXT NOT NULL,
+    message_text TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'PENDING',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 5,
+    next_retry_at TEXT NOT NULL,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE SET NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_tasks_number ON tasks(task_number);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(processing_status);
 CREATE INDEX IF NOT EXISTS idx_audit_classification ON message_audit(classification);
+CREATE INDEX IF NOT EXISTS idx_deliveries_task ON task_deliveries(task_id);
+CREATE INDEX IF NOT EXISTS idx_queue_due ON notification_queue(status, next_retry_at);
 """
 
 
@@ -92,8 +130,12 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _utc_after(seconds: int) -> str:
+    return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat()
+
+
 class TaskDatabase:
-    """Thread-safe-enough single-process SQLite repository for task monitoring."""
+    """Single-process SQLite repository for task monitoring, cursor sync, and retry queues."""
 
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path)
@@ -129,6 +171,37 @@ class TaskDatabase:
         result = str(row[0]) if row else "unknown"
         return (result.lower() == "ok", result)
 
+    # --- Sync cursor for missed-message recovery ---
+
+    def get_last_message_id(self, chat_id: int) -> int:
+        """Return the highest processed Telegram message ID for chat_id (0 if none)."""
+        conn = self._require_conn()
+        row = conn.execute(
+            "SELECT last_message_id FROM sync_state WHERE chat_id = ?",
+            (chat_id,),
+        ).fetchone()
+        return int(row["last_message_id"]) if row is not None else 0
+
+    def update_last_message_id(self, chat_id: int, message_id: int) -> None:
+        """Monotonically advance the persisted last-processed message ID cursor."""
+        if message_id <= 0:
+            return
+        conn = self._require_conn()
+        now = _utc_now()
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO sync_state (chat_id, last_message_id, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    last_message_id = MAX(sync_state.last_message_id, excluded.last_message_id),
+                    updated_at = excluded.updated_at
+                """,
+                (chat_id, message_id, now),
+            )
+
+    # --- Tasks ---
+
     def insert_task(self, task: ParsedTask) -> InsertTaskResult:
         """Persist a new task atomically, detecting duplicate message IDs or duplicate task+URL."""
         conn = self._require_conn()
@@ -136,7 +209,6 @@ class TaskDatabase:
 
         try:
             with conn:
-                # Check existing message ID first for clear duplicate reason
                 existing_msg = conn.execute(
                     "SELECT id FROM tasks WHERE chat_id = ? AND telegram_message_id = ?",
                     (task.chat_id, task.message_id),
@@ -232,6 +304,160 @@ class TaskDatabase:
                 """,
                 (status.value, error_info, _utc_now(), task_id),
             )
+
+    # --- Per-destination delivery tracking ---
+
+    def upsert_task_delivery(
+        self,
+        *,
+        task_id: int,
+        destination: str,
+        notification_type: str,
+        status: str,
+        error_info: str | None = None,
+    ) -> None:
+        """Record or update delivery status independently for each destination."""
+        conn = self._require_conn()
+        now = _utc_now()
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO task_deliveries (
+                    task_id, destination, notification_type, status, attempts, last_error, updated_at
+                ) VALUES (?, ?, ?, ?, 1, ?, ?)
+                ON CONFLICT(task_id, destination, notification_type) DO UPDATE SET
+                    status = excluded.status,
+                    attempts = task_deliveries.attempts + 1,
+                    last_error = excluded.last_error,
+                    updated_at = excluded.updated_at
+                """,
+                (task_id, destination, notification_type, status, error_info, now),
+            )
+
+    def list_task_deliveries(self, task_id: int) -> list[dict[str, Any]]:
+        """Return per-destination delivery rows for a task."""
+        conn = self._require_conn()
+        rows = conn.execute(
+            "SELECT * FROM task_deliveries WHERE task_id = ? ORDER BY id ASC",
+            (task_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def refresh_task_delivery_status(self, task_id: int) -> TaskStatus:
+        """Recompute overall task status from individual destination delivery statuses."""
+        deliveries = self.list_task_deliveries(task_id)
+        if not deliveries:
+            return TaskStatus.DETECTED
+
+        sent = sum(1 for d in deliveries if d["status"] == "SENT")
+        failed = [d for d in deliveries if d["status"] != "SENT"]
+        if sent == len(deliveries):
+            status = TaskStatus.NOTIFIED
+            err = None
+        elif sent > 0:
+            status = TaskStatus.PARTIALLY_NOTIFIED
+            err = f"Failed destinations: {', '.join(d['notification_type'] for d in failed)}"
+        else:
+            status = TaskStatus.NOTIFICATION_FAILED
+            err = f"All destinations failed: {', '.join(d['notification_type'] for d in failed)}"
+
+        self.update_task_status(task_id, status, error_info=err)
+        return status
+
+    # --- Persistent notification retry queue ---
+
+    def enqueue_notification_retry(
+        self,
+        *,
+        task_id: int | None,
+        destination: str,
+        notification_type: str,
+        message_text: str,
+        error_info: str,
+        delay_seconds: int = 30,
+        max_attempts: int = 5,
+    ) -> int:
+        """Add a failed notification to the persistent retry queue."""
+        conn = self._require_conn()
+        now = _utc_now()
+        next_retry = _utc_after(delay_seconds)
+        with conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO notification_queue (
+                    task_id, destination, notification_type, message_text,
+                    status, attempts, max_attempts, next_retry_at, last_error,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 'PENDING', 1, ?, ?, ?, ?, ?)
+                """,
+                (
+                    task_id,
+                    destination,
+                    notification_type,
+                    message_text,
+                    max_attempts,
+                    next_retry,
+                    error_info,
+                    now,
+                    now,
+                ),
+            )
+            return int(cursor.lastrowid)
+
+    def get_due_notification_retries(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Fetch PENDING notifications whose next_retry_at is now or in the past."""
+        conn = self._require_conn()
+        now = _utc_now()
+        rows = conn.execute(
+            """
+            SELECT * FROM notification_queue
+            WHERE status = 'PENDING' AND next_retry_at <= ?
+            ORDER BY id ASC
+            LIMIT ?
+            """,
+            (now, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_retry_sent(self, queue_id: int) -> None:
+        """Mark a queued notification retry as SENT."""
+        conn = self._require_conn()
+        with conn:
+            conn.execute(
+                """
+                UPDATE notification_queue
+                SET status = 'SENT', last_error = NULL, updated_at = ?
+                WHERE id = ?
+                """,
+                (_utc_now(), queue_id),
+            )
+
+    def mark_retry_failed(self, queue_id: int, error_info: str, next_delay_seconds: int) -> str:
+        """Increment retry attempt count; mark DEAD when max_attempts is reached."""
+        conn = self._require_conn()
+        row = conn.execute(
+            "SELECT attempts, max_attempts FROM notification_queue WHERE id = ?",
+            (queue_id,),
+        ).fetchone()
+        if row is None:
+            return "MISSING"
+
+        attempts = int(row["attempts"]) + 1
+        max_attempts = int(row["max_attempts"])
+        new_status = "DEAD" if attempts >= max_attempts else "PENDING"
+        next_retry = _utc_after(next_delay_seconds)
+        with conn:
+            conn.execute(
+                """
+                UPDATE notification_queue
+                SET status = ?, attempts = ?, next_retry_at = ?, last_error = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_status, attempts, next_retry, error_info, _utc_now(), queue_id),
+            )
+        return new_status
+
+    # --- Audit & notification logs ---
 
     def record_message_audit(
         self,

@@ -1,4 +1,4 @@
-"""Notification formatting and delivery via the authenticated personal Telegram account."""
+"""Notification formatting, per-destination tracking, and retry queue via personal Telegram account."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from typing import Any, Protocol, Union
 from zoneinfo import ZoneInfo
 
 from app.config import Settings
-from app.database import TaskDatabase
+from app.database import TaskDatabase, TaskStatus
 from app.logging_config import log_event
 from app.task_parser import ParsedTask, ParseResult
 
@@ -17,6 +17,15 @@ class MessageSender(Protocol):
     """Minimal protocol satisfied by Telethon's TelegramClient.send_message."""
 
     async def send_message(self, entity: Union[int, str], message: str, link_preview: bool = False) -> Any: ...
+
+
+def _parse_destination(raw: str) -> Union[int, str]:
+    if raw.lower() == "me":
+        return "me"
+    try:
+        return int(raw)
+    except ValueError:
+        return raw
 
 
 def _format_local_time(iso_utc: str, tz_name: str) -> str:
@@ -96,7 +105,7 @@ def format_parse_error_notification(
 
 
 class NotificationService:
-    """Sends task alerts and optional status reports using the user's personal Telethon session."""
+    """Sends task alerts and optional status reports with per-destination status & persistent retries."""
 
     def __init__(
         self,
@@ -118,6 +127,8 @@ class NotificationService:
         text: str,
         notification_type: str,
         task_id: int | None,
+        enqueue_on_failure: bool = True,
+        track_delivery: bool = False,
     ) -> bool:
         dest_label = str(destination)
         try:
@@ -128,6 +139,13 @@ class NotificationService:
                 notification_type=notification_type,
                 status="SENT",
             )
+            if track_delivery and task_id is not None:
+                self.database.upsert_task_delivery(
+                    task_id=task_id,
+                    destination=dest_label,
+                    notification_type=notification_type,
+                    status="SENT",
+                )
             log_event(
                 self.logger,
                 logging.INFO,
@@ -146,6 +164,22 @@ class NotificationService:
                 status="FAILED",
                 error_info=error_msg,
             )
+            if track_delivery and task_id is not None:
+                self.database.upsert_task_delivery(
+                    task_id=task_id,
+                    destination=dest_label,
+                    notification_type=notification_type,
+                    status="FAILED",
+                    error_info=error_msg,
+                )
+            if enqueue_on_failure:
+                self.database.enqueue_notification_retry(
+                    task_id=task_id,
+                    destination=dest_label,
+                    notification_type=notification_type,
+                    message_text=text,
+                    error_info=error_msg,
+                )
             log_event(
                 self.logger,
                 logging.ERROR,
@@ -154,17 +188,20 @@ class NotificationService:
                 destination=dest_label,
                 task_id=task_id,
                 error=error_msg,
+                queued_for_retry=enqueue_on_failure,
             )
             return False
 
-    async def notify_new_task(self, task: ParsedTask, task_id: int) -> bool:
-        """Send private new-task alert and any explicitly enabled status destinations."""
+    async def notify_new_task(self, task: ParsedTask, task_id: int) -> TaskStatus:
+        """Send alerts to all enabled destinations and return aggregate TaskStatus."""
         primary_text = format_new_task_notification(task, self.settings.timezone_name)
-        primary_ok = await self._send_safe(
+        await self._send_safe(
             destination=self.settings.notification_chat_id,
             text=primary_text,
             notification_type="NEW_TASK",
             task_id=task_id,
+            enqueue_on_failure=True,
+            track_delivery=True,
         )
 
         status_text = format_status_report(task, self.settings.timezone_name)
@@ -174,6 +211,8 @@ class NotificationService:
                 text=status_text,
                 notification_type="STATUS_GROUP",
                 task_id=task_id,
+                enqueue_on_failure=True,
+                track_delivery=True,
             )
         if self.settings.enable_cashier_notifications and self.settings.cashier_chat_id is not None:
             await self._send_safe(
@@ -181,9 +220,43 @@ class NotificationService:
                 text=status_text,
                 notification_type="STATUS_CASHIER",
                 task_id=task_id,
+                enqueue_on_failure=True,
+                track_delivery=True,
             )
 
-        return primary_ok
+        return self.database.refresh_task_delivery_status(task_id)
+
+    async def process_retry_queue(self, limit: int = 20) -> int:
+        """Retry due failed notifications from SQLite and update per-destination statuses."""
+        due = self.database.get_due_notification_retries(limit=limit)
+        succeeded = 0
+        for item in due:
+            queue_id = int(item["id"])
+            task_id = int(item["task_id"]) if item["task_id"] is not None else None
+            destination = _parse_destination(str(item["destination"]))
+            notification_type = str(item["notification_type"])
+            text = str(item["message_text"])
+            attempts = int(item["attempts"])
+
+            ok = await self._send_safe(
+                destination=destination,
+                text=text,
+                notification_type=notification_type,
+                task_id=task_id,
+                enqueue_on_failure=False,
+                track_delivery=(task_id is not None and notification_type in {"NEW_TASK", "STATUS_GROUP", "STATUS_CASHIER"}),
+            )
+            if ok:
+                self.database.mark_retry_sent(queue_id)
+                succeeded += 1
+            else:
+                next_delay = min(300, 30 * (2 ** min(attempts, 4)))
+                self.database.mark_retry_failed(queue_id, "retry_send_failed", next_delay)
+
+            if task_id is not None and notification_type in {"NEW_TASK", "STATUS_GROUP", "STATUS_CASHIER"}:
+                self.database.refresh_task_delivery_status(task_id)
+
+        return succeeded
 
     async def notify_duplicate(self, task: ParsedTask, reason: str, task_id: int | None) -> bool:
         """Notify the owner privately when a duplicate task is caught."""

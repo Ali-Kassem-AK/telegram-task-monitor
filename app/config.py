@@ -17,10 +17,17 @@ class ConfigError(ValueError):
     """Raised when configuration is missing or invalid."""
 
 
-def _parse_bool(value: str | None, default: bool = False) -> bool:
+def _parse_bool(name: str, value: str | None, default: bool = False) -> bool:
     if value is None or value.strip() == "":
         return default
-    return value.strip().lower() in {"1", "true", "yes", "on"}
+    cleaned = value.strip().lower()
+    if cleaned in {"1", "true", "yes", "on"}:
+        return True
+    if cleaned in {"0", "false", "no", "off"}:
+        return False
+    raise ConfigError(
+        f"Environment variable {name} must be a boolean (true/false, 1/0, yes/no, on/off), got {value!r}"
+    )
 
 
 def _parse_int(name: str, value: str | None, default: int | None = None) -> int:
@@ -205,12 +212,16 @@ def load_settings(env_file: Path | str | None = None, *, load_dotenv_file: bool 
         task_group_id=task_group_id,
         admin_user_id=admin_user_id,
         notification_chat_id=notification_chat_id,
-        enable_group_status_notifications=_parse_bool(os.getenv("ENABLE_GROUP_STATUS_NOTIFICATIONS"), False),
+        enable_group_status_notifications=_parse_bool(
+            "ENABLE_GROUP_STATUS_NOTIFICATIONS", os.getenv("ENABLE_GROUP_STATUS_NOTIFICATIONS"), False
+        ),
         group_status_chat_id=group_status_chat_id,
-        enable_cashier_notifications=_parse_bool(os.getenv("ENABLE_CASHIER_NOTIFICATIONS"), False),
+        enable_cashier_notifications=_parse_bool(
+            "ENABLE_CASHIER_NOTIFICATIONS", os.getenv("ENABLE_CASHIER_NOTIFICATIONS"), False
+        ),
         cashier_chat_id=cashier_chat_id,
-        notify_on_duplicate=_parse_bool(os.getenv("NOTIFY_ON_DUPLICATE"), True),
-        notify_on_parse_error=_parse_bool(os.getenv("NOTIFY_ON_PARSE_ERROR"), True),
+        notify_on_duplicate=_parse_bool("NOTIFY_ON_DUPLICATE", os.getenv("NOTIFY_ON_DUPLICATE"), True),
+        notify_on_parse_error=_parse_bool("NOTIFY_ON_PARSE_ERROR", os.getenv("NOTIFY_ON_PARSE_ERROR"), True),
         sqlite_db_path=Path(
             os.getenv("SQLITE_DB_PATH", str(default_data_dir / "tasks.db")).strip()
         ).expanduser(),
@@ -225,7 +236,9 @@ def load_settings(env_file: Path | str | None = None, *, load_dotenv_file: bool 
         schedule_start_minute=start_minute,
         schedule_end_hour=end_hour,
         schedule_end_minute=end_minute,
-        enforce_schedule_window=_parse_bool(os.getenv("ENFORCE_SCHEDULE_WINDOW"), True),
+        enforce_schedule_window=_parse_bool(
+            "ENFORCE_SCHEDULE_WINDOW", os.getenv("ENFORCE_SCHEDULE_WINDOW"), True
+        ),
         reconnect_base_delay_seconds=base_delay,
         reconnect_max_delay_seconds=max_delay,
         health_check_interval_seconds=_parse_int(
@@ -234,7 +247,9 @@ def load_settings(env_file: Path | str | None = None, *, load_dotenv_file: bool 
         max_heartbeat_age_seconds=_parse_int(
             "MAX_HEARTBEAT_AGE_SECONDS", os.getenv("MAX_HEARTBEAT_AGE_SECONDS"), 180
         ),
-        allow_session_inside_repo=_parse_bool(os.getenv("ALLOW_SESSION_INSIDE_REPO"), False),
+        allow_session_inside_repo=_parse_bool(
+            "ALLOW_SESSION_INSIDE_REPO", os.getenv("ALLOW_SESSION_INSIDE_REPO"), False
+        ),
     )
     settings.validate_security()
     return settings

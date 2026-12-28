@@ -13,10 +13,22 @@ from typing import Any
 _SENSITIVE_KEY_PATTERNS = re.compile(r"(api_hash|password|otp|code|session|token|secret)", re.IGNORECASE)
 
 
+_SENSITIVE_TEXT_PATTERNS = re.compile(
+    r"((?:api_hash|password|otp|code|session|token|secret)\s*[=:]\s*)([^\s,'\"]+)",
+    re.IGNORECASE,
+)
+
+
 def _redact_value(key: str, value: Any) -> Any:
     if _SENSITIVE_KEY_PATTERNS.search(key):
         return "[REDACTED]"
+    if isinstance(value, str):
+        return _SENSITIVE_TEXT_PATTERNS.sub(r"\1[REDACTED]", value)
     return value
+
+
+def _redact_text(text: str) -> str:
+    return _SENSITIVE_TEXT_PATTERNS.sub(r"\1[REDACTED]", text)
 
 
 class JsonLogFormatter(logging.Formatter):
@@ -27,7 +39,7 @@ class JsonLogFormatter(logging.Formatter):
             "ts": datetime.fromtimestamp(record.created, tz=timezone.utc).isoformat(),
             "level": record.levelname,
             "logger": record.name,
-            "message": record.getMessage(),
+            "message": _redact_text(record.getMessage()),
         }
 
         extra_fields = getattr(record, "extra_fields", None)
@@ -36,7 +48,7 @@ class JsonLogFormatter(logging.Formatter):
                 payload[key] = _redact_value(str(key), value)
 
         if record.exc_info:
-            payload["exception"] = self.formatException(record.exc_info)
+            payload["exception"] = _redact_text(self.formatException(record.exc_info))
 
         return json.dumps(payload, ensure_ascii=False, default=str)
 

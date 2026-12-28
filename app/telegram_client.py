@@ -27,18 +27,22 @@ def compute_backoff_delay(attempt: int, base_delay: int, max_delay: int) -> int:
 
 
 def restrict_session_permissions(session_file: Path, logger: logging.Logger) -> None:
-    """Ensure the Telethon session file is readable/writable only by its owner (0600)."""
+    """Enforce owner-only (0600) permissions on the Telethon session file; fail closed on error."""
     if not session_file.exists():
         return
     try:
         os.chmod(session_file, 0o600)
+        mode = session_file.stat().st_mode & 0o777
     except OSError as exc:
-        log_event(
-            logger,
-            logging.WARNING,
-            "Could not restrict session file permissions",
-            session_file=str(session_file),
-            error=str(exc),
+        raise PersonalAuthRequiredError(
+            f"Failed to restrict permissions on session file {session_file}: {exc}. "
+            "Refusing to run with potentially insecure session permissions."
+        ) from exc
+
+    if mode & 0o077 != 0:
+        raise PersonalAuthRequiredError(
+            f"Session file {session_file} has overly permissive mode {oct(mode)}. "
+            "Expected 0o600 (owner read/write only). Refusing to run."
         )
 
 
@@ -102,3 +106,57 @@ async def ensure_personal_session_authorized(
         username=user_info["username"],
     )
     return user_info
+
+
+async def verify_destinations(
+    client: TelegramClient,
+    settings: Settings,
+    logger: logging.Logger,
+) -> dict[str, str]:
+    """Preflight-resolve all configured Telegram chat destinations (refreshing dialogs once if needed).
+
+    Returns a mapping of destination_label -> "ok" | "error: <detail>".
+    """
+    targets: list[tuple[str, int | str]] = [
+        ("TASK_GROUP_ID", settings.task_group_id),
+        ("NOTIFICATION_CHAT_ID", settings.notification_chat_id),
+    ]
+    if settings.enable_group_status_notifications and settings.group_status_chat_id is not None:
+        targets.append(("GROUP_STATUS_CHAT_ID", settings.group_status_chat_id))
+    if settings.enable_cashier_notifications and settings.cashier_chat_id is not None:
+        targets.append(("CASHIER_CHAT_ID", settings.cashier_chat_id))
+
+    dialogs_loaded = False
+    results: dict[str, str] = {}
+
+    for label, target in targets:
+        try:
+            await client.get_input_entity(target)
+            results[label] = "ok"
+            continue
+        except Exception as first_exc:
+            if not dialogs_loaded:
+                try:
+                    await client.get_dialogs()
+                    dialogs_loaded = True
+                except Exception as dlg_exc:
+                    results[label] = f"error: failed loading dialogs: {dlg_exc}"
+                    log_event(logger, logging.ERROR, "Failed refreshing dialogs", error=str(dlg_exc))
+                    continue
+            try:
+                await client.get_input_entity(target)
+                results[label] = "ok"
+            except Exception as second_exc:
+                err = f"{type(second_exc).__name__}: {second_exc}"
+                results[label] = f"error: {err}"
+                log_event(
+                    logger,
+                    logging.ERROR,
+                    "Destination preflight resolution failed",
+                    label=label,
+                    target=str(target),
+                    error=err,
+                    initial_error=str(first_exc),
+                )
+
+    return results

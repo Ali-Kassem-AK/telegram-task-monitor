@@ -98,7 +98,7 @@ _COMMISSION_PATTERNS = [
     ),
 ]
 
-# Hotel / Business name patterns (English + Arabic)
+# Hotel / Business name patterns (English + Arabic + Egyptian Arabic)
 _BUSINESS_PATTERNS = [
     re.compile(
         r"(?:^|\n)\s*(?:hotel|business|place|location|name|hotel\s*name|business\s*name)\s*[:\-]\s*([^\n]+)",
@@ -108,37 +108,46 @@ _BUSINESS_PATTERNS = [
         r"(?:^|\n)\s*(?:الفندق|اسم\s*الفندق|المكان|النشاط|العمل|اسم\s*المكان)\s*[:\-]\s*([^\n]+)",
         re.IGNORECASE,
     ),
-    # Common alternate format: "Open Google Maps and search for: <Name>"
+    # Common alternate formats: "Open Google Maps and search for: <Name>" (same line or next line)
     re.compile(
-        r"search\s+for\s*[:\-]\s*([^\n]+)",
+        r"search\s+for\s*[:\-]\s*(?:\r?\n\s*)?([^\n]+)",
         re.IGNORECASE,
     ),
     re.compile(
-        r"ابحث\s+عن\s*[:\-]\s*([^\n]+)",
+        r"ابحث(?:/ي)?\s+عن\s*[:\-]?\s*(?:\r?\n\s*)?([^\n]+)",
+        re.IGNORECASE,
+    ),
+    # Egyptian Arabic actual task format: افتح/ي "Google Maps" ودوّر/ي على:\n<Hotel Name>
+    re.compile(
+        r"(?:و?\s*دو[ّ]?ر(?:/ي)?|دوري)\s+عل[ىي]\s*[:\-]?\s*(?:\r?\n\s*)?([^\n]+)",
         re.IGNORECASE,
     ),
 ]
 
-# Deadline / Task duration patterns (English + Arabic)
+# Deadline / Task duration patterns (English + Arabic + Egyptian Arabic)
 _DURATION_PATTERNS = [
     re.compile(
         r"(?:task\s*)?(?:duration|deadline|time\s*limit)\s*[:\-]?\s*(\d+)\s*(?:minutes?|mins?|دقيقة|دقائق)?",
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?:مدة\s*المهمة|المدة|المهلة|الوقت\s*المتاح)\s*[:\-]?\s*(\d+)\s*(?:دقيقة|دقائق|minutes?|mins?)?",
+        r"(?:مدة\s*المهمة|وقت\s*المهمة|المدة|المهلة|الوقت\s*المتاح)\s*[:\-]?\s*(\d+)\s*(?:دقيقة|دقائق|minutes?|mins?)?",
         re.IGNORECASE,
     ),
 ]
 
-# Next scheduled task time patterns (English + Arabic)
+# Next scheduled task time patterns (English + Arabic + Egyptian Arabic)
 _NEXT_TASK_PATTERNS = [
     re.compile(
         r"(?:next\s*task(?:\s*(?:time|at|schedule))?)\s*[:\-]?\s*([^\n]+)",
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?:المهمة\s*(?:القادمة|التالية)|موعد\s*المهمة\s*(?:القادمة|التالية))\s*[:\-]?\s*([^\n]+)",
+        r"(?:المهمة\s*(?:القادمة|التالية|الجاية)(?:\s*(?:هتنزل|في|الساعة))*)\s*[:\-]?\s*([^\n]+)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:موعد\s*المهمة\s*(?:القادمة|التالية|الجاية))\s*[:\-]?\s*([^\n]+)",
         re.IGNORECASE,
     ),
 ]
@@ -146,7 +155,7 @@ _NEXT_TASK_PATTERNS = [
 # Signals indicating a message looks like an attempted task (to distinguish casual chat from broken tasks)
 _TASK_SIGNAL_KEYWORDS = re.compile(
     r"\b(task|commission|hotel|duration|deadline|google\s*maps)\b|"
-    r"(المهمة|مهمة|العمولة|الفندق|مدة\s*المهمة|خرائط\s*جوجل)",
+    r"(المهمة|مهمة|العمولة|الفندق|مدة\s*المهمة|وقت\s*المهمة|خرائط\s*جوجل|دو[ّ]?ر(?:/ي)?\s+عل[ىي]|دوري\s+عل[ىي])",
     re.IGNORECASE,
 )
 

@@ -123,7 +123,7 @@ Run on your Ubuntu VPS:
 
 ```bash
 # Install Python, venv, Git, SQLite, tzdata
-git clone https://github.com/YOUR_USERNAME/telegram-task-monitor.git /tmp/ttm
+git clone https://github.com/Ali-Kassem-AK/telegram-task-monitor.git /tmp/ttm
 sudo mv /tmp/ttm /opt/telegram-task-monitor
 sudo chown -R ubuntu:ubuntu /opt/telegram-task-monitor
 cd /opt/telegram-task-monitor

@@ -10,6 +10,7 @@ import signal
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from telethon import events
 
@@ -25,6 +26,7 @@ from app.telegram_client import (
     build_telegram_client,
     compute_backoff_delay,
     ensure_personal_session_authorized,
+    verify_destinations,
 )
 
 
@@ -42,9 +44,23 @@ def write_heartbeat(heartbeat_path: Path, *, status: str, connected: bool, user_
     tmp_path.replace(heartbeat_path)
 
 
-def run_health_check(settings: Settings) -> int:
-    """Verify SQLite integrity and heartbeat freshness. Returns 0 if healthy, 1 otherwise."""
+def run_health_check(settings: Settings, *, now: datetime | None = None) -> int:
+    """Verify SQLite integrity and heartbeat state, accounting for scheduled off-hours.
+
+    Returns 0 when healthy (including expected scheduled shutdown outside Cairo working hours),
+    and 1 when unhealthy (auth required, unexpected disconnection, stale heartbeat, or DB error).
+    """
     errors: list[str] = []
+    state = "unknown"
+
+    schedule = ScheduleWindow(
+        timezone_name=settings.timezone_name,
+        start_hour=settings.schedule_start_hour,
+        start_minute=settings.schedule_start_minute,
+        end_hour=settings.schedule_end_hour,
+        end_minute=settings.schedule_end_minute,
+    )
+    in_window = (not settings.enforce_schedule_window) or schedule.is_within_window(now)
 
     if settings.sqlite_db_path.exists():
         db = TaskDatabase(settings.sqlite_db_path)
@@ -61,25 +77,92 @@ def run_health_check(settings: Settings) -> int:
         errors.append(f"SQLite database not found: {settings.sqlite_db_path}")
 
     if not settings.heartbeat_path.exists():
-        errors.append(f"Heartbeat file not found: {settings.heartbeat_path}")
+        if not in_window:
+            state = "scheduled_off_hours"
+        else:
+            state = "missing_heartbeat"
+            errors.append(f"Heartbeat file not found: {settings.heartbeat_path}")
     else:
         try:
             data = json.loads(settings.heartbeat_path.read_text(encoding="utf-8"))
+            hb_status = str(data.get("status", "unknown"))
+            hb_connected = bool(data.get("connected", False))
             ts = datetime.fromisoformat(str(data["timestamp"]))
-            age = (datetime.now(timezone.utc) - ts.astimezone(timezone.utc)).total_seconds()
-            if age > settings.max_heartbeat_age_seconds:
-                errors.append(f"Heartbeat is stale ({age:.0f}s old > {settings.max_heartbeat_age_seconds}s)")
-            if not data.get("connected", False):
-                errors.append(f"Service reports disconnected state (status={data.get('status')})")
+            ref_now = now.astimezone(timezone.utc) if now and now.tzinfo else datetime.now(timezone.utc)
+            age = (ref_now - ts.astimezone(timezone.utc)).total_seconds()
+
+            if hb_status == "auth_required":
+                state = "auth_required"
+                errors.append("Personal Telegram authorization is required (status=auth_required)")
+            elif not in_window and hb_status == "stopped":
+                state = "scheduled_off_hours"
+            elif not in_window and not hb_connected:
+                state = "off_hours_disconnected"
+                errors.append(f"Service is disconnected outside working hours (status={hb_status})")
+            else:
+                if age > settings.max_heartbeat_age_seconds:
+                    state = "stale_heartbeat"
+                    errors.append(f"Heartbeat is stale ({age:.0f}s old > {settings.max_heartbeat_age_seconds}s)")
+                if not hb_connected:
+                    state = hb_status if hb_status != "unknown" else "disconnected"
+                    errors.append(f"Service reports disconnected state (status={hb_status})")
+                elif not errors:
+                    state = "running"
         except Exception as exc:
+            state = "invalid_heartbeat"
             errors.append(f"Invalid heartbeat file: {exc}")
 
-    if errors:
-        print(json.dumps({"healthy": False, "errors": errors}, indent=2))
-        return 1
+    healthy = len(errors) == 0
+    print(json.dumps({"healthy": healthy, "state": state, "in_window": in_window, "errors": errors}, indent=2))
+    return 0 if healthy else 1
 
-    print(json.dumps({"healthy": True, "errors": []}, indent=2))
-    return 0
+
+async def recover_missed_messages(
+    *,
+    client: Any,
+    settings: Settings,
+    database: TaskDatabase,
+    processor: MessageProcessor,
+    logger: logging.Logger,
+) -> int:
+    """Fetch and process messages missed since the persisted last_message_id cursor."""
+    last_id = database.get_last_message_id(settings.task_group_id)
+    if last_id <= 0:
+        log_event(
+            logger,
+            logging.INFO,
+            "No prior message cursor found; starting live monitoring from current tip",
+            chat_id=settings.task_group_id,
+        )
+        return 0
+
+    recovered = 0
+    async for msg in client.iter_messages(settings.task_group_id, min_id=last_id, reverse=True):
+        msg_id = int(getattr(msg, "id", 0))
+        if msg_id <= last_id:
+            continue
+        sender_id = getattr(msg, "sender_id", None)
+        text = getattr(msg, "message", None)
+        received_at = getattr(msg, "date", None)
+        await processor.process_message(
+            chat_id=settings.task_group_id,
+            sender_id=int(sender_id) if sender_id is not None else None,
+            message_id=msg_id,
+            text=text,
+            received_at=received_at,
+        )
+        recovered += 1
+
+    log_event(
+        logger,
+        logging.INFO,
+        "Missed-message catch-up complete",
+        chat_id=settings.task_group_id,
+        previous_cursor=last_id,
+        new_cursor=database.get_last_message_id(settings.task_group_id),
+        recovered_count=recovered,
+    )
+    return recovered
 
 
 async def _heartbeat_loop(
@@ -117,8 +200,30 @@ async def _heartbeat_loop(
             continue
 
 
+async def _retry_queue_loop(
+    *,
+    stop_event: asyncio.Event,
+    notifications: NotificationService,
+    logger: logging.Logger,
+    interval_seconds: int = 30,
+) -> None:
+    """Periodically retry due failed notifications while connected."""
+    while not stop_event.is_set():
+        try:
+            sent = await notifications.process_retry_queue()
+            if sent > 0:
+                log_event(logger, logging.INFO, "Retried pending notifications", sent_count=sent)
+        except Exception as exc:
+            log_event(logger, logging.ERROR, "Error processing notification retry queue", error=str(exc))
+
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=interval_seconds)
+        except asyncio.TimeoutError:
+            continue
+
+
 async def run_monitor(settings: Settings) -> int:
-    """Run the monitoring daemon with automatic reconnection and graceful shutdown."""
+    """Run the monitoring daemon with automatic reconnection, catch-up, retries, and graceful shutdown."""
     settings.ensure_directories()
     logger = configure_logging(
         log_dir=settings.log_dir,
@@ -135,6 +240,7 @@ async def run_monitor(settings: Settings) -> int:
     )
 
     if settings.enforce_schedule_window and not schedule.is_within_window():
+        write_heartbeat(settings.heartbeat_path, status="stopped", connected=False)
         log_event(
             logger,
             logging.INFO,
@@ -189,11 +295,16 @@ async def run_monitor(settings: Settings) -> int:
     try:
         while not stop_event.is_set():
             client = build_telegram_client(settings)
+            retry_task: asyncio.Task[None] | None = None
             try:
                 user_info = await ensure_personal_session_authorized(client, settings, logger)
                 client_state["connected"] = True
                 client_state["user_id"] = user_info["user_id"]
                 attempt = 0
+
+                # Preflight check on all configured Telegram destinations
+                preflight = await verify_destinations(client, settings, logger)
+                log_event(logger, logging.INFO, "Destination preflight results", results=preflight)
 
                 notifications = NotificationService(
                     sender=client,
@@ -208,6 +319,15 @@ async def run_monitor(settings: Settings) -> int:
                     logger=logger,
                 )
 
+                # Catch up any messages missed while offline or during restart
+                await recover_missed_messages(
+                    client=client,
+                    settings=settings,
+                    database=database,
+                    processor=processor,
+                    logger=logger,
+                )
+
                 @client.on(events.NewMessage(chats=[settings.task_group_id]))
                 async def _on_new_message(event: events.NewMessage.Event) -> None:
                     try:
@@ -219,6 +339,10 @@ async def run_monitor(settings: Settings) -> int:
                             "Unhandled error processing message",
                             error=f"{type(exc).__name__}: {exc}",
                         )
+
+                retry_task = asyncio.create_task(
+                    _retry_queue_loop(stop_event=stop_event, notifications=notifications, logger=logger)
+                )
 
                 write_heartbeat(
                     settings.heartbeat_path,
@@ -246,7 +370,6 @@ async def run_monitor(settings: Settings) -> int:
                 if stop_event.is_set():
                     break
 
-                # Unexpected disconnection
                 client_state["connected"] = False
                 exc = next(iter(done)).exception()
                 log_event(
@@ -270,6 +393,12 @@ async def run_monitor(settings: Settings) -> int:
                     error=f"{type(exc).__name__}: {exc}",
                 )
             finally:
+                if retry_task is not None:
+                    retry_task.cancel()
+                    try:
+                        await retry_task
+                    except asyncio.CancelledError:
+                        pass
                 try:
                     if client.is_connected():
                         await client.disconnect()
@@ -297,7 +426,8 @@ async def run_monitor(settings: Settings) -> int:
             await heartbeat_task
         except asyncio.CancelledError:
             pass
-        write_heartbeat(settings.heartbeat_path, status="stopped", connected=False)
+        if exit_code != 3:
+            write_heartbeat(settings.heartbeat_path, status="stopped", connected=False)
         database.close()
         log_event(logger, logging.INFO, "Monitor stopped cleanly", exit_code=exit_code)
 

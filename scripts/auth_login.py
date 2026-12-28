@@ -17,8 +17,10 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+import logging
+
 from app.config import ConfigError, load_settings  # noqa: E402
-from app.telegram_client import build_telegram_client  # noqa: E402
+from app.telegram_client import build_telegram_client, verify_destinations  # noqa: E402
 
 
 async def _authorize() -> int:
@@ -40,6 +42,10 @@ async def _authorize() -> int:
             print("ERROR: Loaded account is a bot, not a personal account.", file=sys.stderr)
             return 3
         print(f"Success! Authorized personal account ID: {me.id} (username: {getattr(me, 'username', None) or 'none'})")
+        preflight = await verify_destinations(client, settings, logging.getLogger("auth_login"))
+        print("Destination preflight check:")
+        for label, status in preflight.items():
+            print(f"  - {label}: {status}")
     finally:
         await client.disconnect()
 

@@ -47,6 +47,10 @@ class MessageProcessor:
 
         # 1. Verify group and administrator numeric user ID
         check = self.admin_detector.check(chat_id=chat_id, sender_id=sender_id)
+        # Always advance the target group cursor even for non-admin messages so catch-up stays fast
+        if chat_id is not None and check.reason != "wrong_chat_id":
+            self.database.update_last_message_id(chat_id, message_id)
+
         if not check.is_authorized:
             self.database.record_message_audit(
                 chat_id=safe_chat_id,
@@ -165,16 +169,12 @@ class MessageProcessor:
             message_id=message_id,
         )
 
-        # 4. Send notification via personal account
-        notified = await self.notifications.notify_new_task(task, insert_res.task_id)
-        if notified:
-            self.database.update_task_status(insert_res.task_id, TaskStatus.NOTIFIED)
+        # 4. Send notification via personal account (independent per-destination status)
+        final_status = await self.notifications.notify_new_task(task, insert_res.task_id)
+        if final_status == TaskStatus.NOTIFIED:
             return "notified"
-        self.database.update_task_status(
-            insert_res.task_id,
-            TaskStatus.NOTIFICATION_FAILED,
-            error_info="Primary notification delivery failed; see notification_logs.",
-        )
+        if final_status == TaskStatus.PARTIALLY_NOTIFIED:
+            return "partially_notified"
         return "notification_failed"
 
 
