@@ -194,8 +194,92 @@ class NotificationService:
             )
             return False
 
+    def build_outbox_entries(self, task: ParsedTask) -> list[tuple[str, str, str]]:
+        """Build the list of (destination, notification_type, message_text) outbox records for a task."""
+        primary_text = format_new_task_notification(task, self.settings.timezone_name)
+        entries: list[tuple[str, str, str]] = [
+            (str(self.settings.notification_chat_id), "NEW_TASK", primary_text),
+        ]
+        status_text = format_status_report(task, self.settings.timezone_name)
+        if self.settings.enable_group_status_notifications and self.settings.group_status_chat_id is not None:
+            entries.append((str(self.settings.group_status_chat_id), "STATUS_GROUP", status_text))
+        if self.settings.enable_cashier_notifications and self.settings.cashier_chat_id is not None:
+            entries.append((str(self.settings.cashier_chat_id), "STATUS_CASHIER", status_text))
+        return entries
+
+    async def _process_queue_item(self, item: dict[str, Any]) -> bool:
+        """Atomically claim and deliver a single notification_queue item."""
+        queue_id = int(item["id"])
+        if not self.database.claim_notification_retry(queue_id):
+            return False
+
+        task_id = int(item["task_id"]) if item["task_id"] is not None else None
+        destination = _parse_destination(str(item["destination"]))
+        notification_type = str(item["notification_type"])
+        text = str(item["message_text"])
+        attempts = int(item["attempts"])
+        track = task_id is not None and notification_type in {"NEW_TASK", "STATUS_GROUP", "STATUS_CASHIER"}
+
+        ok = await self._send_safe(
+            destination=destination,
+            text=text,
+            notification_type=notification_type,
+            task_id=task_id,
+            enqueue_on_failure=False,
+            track_delivery=track,
+        )
+        if ok:
+            self.database.mark_retry_sent(queue_id)
+        else:
+            next_delay = min(300, 30 * (2 ** min(attempts, 4)))
+            new_status = self.database.mark_retry_failed(queue_id, "retry_send_failed", next_delay)
+            if new_status == "DEAD":
+                log_event(
+                    self.logger,
+                    logging.CRITICAL,
+                    "Notification retry exhausted and moved to dead-letter state",
+                    queue_id=queue_id,
+                    task_id=task_id,
+                    destination=str(destination),
+                    notification_type=notification_type,
+                )
+                if str(destination) != str(self.settings.notification_chat_id):
+                    alert_text = "\n".join(
+                        [
+                            "DEAD-LETTER NOTIFICATION ALERT",
+                            f"Queue ID: {queue_id}",
+                            f"Task ID: {task_id}",
+                            f"Destination: {destination}",
+                            f"Type: {notification_type}",
+                            "Retries exhausted; inspect with: python -m app.main --dead-letter-report",
+                        ]
+                    )
+                    await self._send_safe(
+                        destination=self.settings.notification_chat_id,
+                        text=alert_text,
+                        notification_type="DEAD_LETTER_ALERT",
+                        task_id=task_id,
+                        enqueue_on_failure=False,
+                        track_delivery=False,
+                    )
+
+        if track and task_id is not None:
+            self.database.refresh_task_delivery_status(task_id)
+        return ok
+
+    async def deliver_task_outbox(self, task_id: int) -> TaskStatus:
+        """Deliver all PENDING outbox records for task_id and return aggregate TaskStatus."""
+        async with self._retry_lock:
+            pending = self.database.get_pending_outbox_for_task(task_id)
+            for item in pending:
+                await self._process_queue_item(item)
+            return self.database.refresh_task_delivery_status(task_id)
+
     async def notify_new_task(self, task: ParsedTask, task_id: int) -> TaskStatus:
-        """Send alerts to all enabled destinations and return aggregate TaskStatus."""
+        """Deliver outbox records if present; otherwise send directly and return aggregate TaskStatus."""
+        if self.database.get_pending_outbox_for_task(task_id):
+            return await self.deliver_task_outbox(task_id)
+
         primary_text = format_new_task_notification(task, self.settings.timezone_name)
         await self._send_safe(
             destination=self.settings.notification_chat_id,
@@ -237,66 +321,8 @@ class NotificationService:
             due = self.database.get_due_notification_retries(limit=limit)
             succeeded = 0
             for item in due:
-                queue_id = int(item["id"])
-                if not self.database.claim_notification_retry(queue_id):
-                    continue
-
-                task_id = int(item["task_id"]) if item["task_id"] is not None else None
-                destination = _parse_destination(str(item["destination"]))
-                notification_type = str(item["notification_type"])
-                text = str(item["message_text"])
-                attempts = int(item["attempts"])
-
-                ok = await self._send_safe(
-                    destination=destination,
-                    text=text,
-                    notification_type=notification_type,
-                    task_id=task_id,
-                    enqueue_on_failure=False,
-                    track_delivery=(
-                        task_id is not None and notification_type in {"NEW_TASK", "STATUS_GROUP", "STATUS_CASHIER"}
-                    ),
-                )
-                if ok:
-                    self.database.mark_retry_sent(queue_id)
+                if await self._process_queue_item(item):
                     succeeded += 1
-                else:
-                    next_delay = min(300, 30 * (2 ** min(attempts, 4)))
-                    new_status = self.database.mark_retry_failed(queue_id, "retry_send_failed", next_delay)
-                    if new_status == "DEAD":
-                        log_event(
-                            self.logger,
-                            logging.CRITICAL,
-                            "Notification retry exhausted and moved to dead-letter state",
-                            queue_id=queue_id,
-                            task_id=task_id,
-                            destination=str(destination),
-                            notification_type=notification_type,
-                        )
-                        # Best-effort alert to owner if the dead destination is not already the owner alert chat
-                        if str(destination) != str(self.settings.notification_chat_id):
-                            alert_text = "\n".join(
-                                [
-                                    "DEAD-LETTER NOTIFICATION ALERT",
-                                    f"Queue ID: {queue_id}",
-                                    f"Task ID: {task_id}",
-                                    f"Destination: {destination}",
-                                    f"Type: {notification_type}",
-                                    "Retries exhausted; inspect with: python -m app.main --dead-letter-report",
-                                ]
-                            )
-                            await self._send_safe(
-                                destination=self.settings.notification_chat_id,
-                                text=alert_text,
-                                notification_type="DEAD_LETTER_ALERT",
-                                task_id=task_id,
-                                enqueue_on_failure=False,
-                                track_delivery=False,
-                            )
-
-                if task_id is not None and notification_type in {"NEW_TASK", "STATUS_GROUP", "STATUS_CASHIER"}:
-                    self.database.refresh_task_delivery_status(task_id)
-
             return succeeded
 
     async def notify_duplicate(self, task: ParsedTask, reason: str, task_id: int | None) -> bool:

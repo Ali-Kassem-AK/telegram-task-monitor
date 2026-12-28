@@ -1,4 +1,4 @@
-"""Incoming message orchestration pipeline: serialized filter -> parse -> persist -> notify -> cursor."""
+"""Incoming message orchestration pipeline: serialized filter -> parse -> atomic outbox -> deliver -> cursor."""
 
 from __future__ import annotations
 
@@ -14,11 +14,18 @@ from app.notifications import NotificationService
 from app.task_parser import ParseStatus, parse_task_message
 
 
+class ProcessingHaltedError(RuntimeError):
+    """Raised when processing is halted because an earlier message failed and awaits recovery."""
+
+
 class MessageProcessor:
     """Serialized deterministic pipeline for handling incoming Telegram messages.
 
-    Safety guarantee: the persisted sync cursor (`last_message_id`) is ONLY advanced
-    after processing and database persistence complete without raising an exception.
+    Safety guarantees:
+    - The persisted sync cursor (`last_message_id`) is ONLY advanced after processing,
+      database persistence, and outbox delivery complete without raising an exception.
+    - If a message raises an exception, processing halts so no later message can advance
+      the high-water cursor past the failed message. Recovery must replay from the cursor.
     """
 
     def __init__(
@@ -34,6 +41,15 @@ class MessageProcessor:
         self.notifications = notifications
         self.logger = logger
         self._lock = asyncio.Lock()
+        self._halted_on_message_id: int | None = None
+
+    @property
+    def halted_on_message_id(self) -> int | None:
+        return self._halted_on_message_id
+
+    def clear_halt(self) -> None:
+        """Clear a processing halt once recovery begins."""
+        self._halted_on_message_id = None
 
     async def process_message(
         self,
@@ -46,13 +62,22 @@ class MessageProcessor:
     ) -> str:
         """Process one incoming message under a serialization lock."""
         async with self._lock:
-            return await self._process_message_unlocked(
-                chat_id=chat_id,
-                sender_id=sender_id,
-                message_id=message_id,
-                text=text,
-                received_at=received_at,
-            )
+            if self._halted_on_message_id is not None:
+                raise ProcessingHaltedError(
+                    f"Processing halted due to earlier failed message_id={self._halted_on_message_id}; "
+                    f"refusing to process message_id={message_id} before recovery."
+                )
+            try:
+                return await self._process_message_unlocked(
+                    chat_id=chat_id,
+                    sender_id=sender_id,
+                    message_id=message_id,
+                    text=text,
+                    received_at=received_at,
+                )
+            except Exception:
+                self._halted_on_message_id = message_id
+                raise
 
     async def _process_message_unlocked(
         self,
@@ -147,11 +172,44 @@ class MessageProcessor:
             self.database.update_last_message_id(int(chat_id), message_id)  # type: ignore[arg-type]
             return "parse_error"
 
-        # 3. Persist valid task with duplicate detection
+        # 3. Persist valid task AND pending outbox delivery rows atomically
         assert parse_result.task is not None
         task = parse_result.task
-        insert_res = self.database.insert_task(task)
+        outbox_entries = self.notifications.build_outbox_entries(task)
+        insert_res = self.database.insert_task_with_outbox(task, outbox_entries)
 
+        # Same Telegram message_id replayed after a crash before notifications completed:
+        # resume pending outbox deliveries instead of sending a duplicate-task warning.
+        if insert_res.duplicate_reason == "same_message_replay" and insert_res.task_id is not None:
+            pending = self.database.get_pending_outbox_for_task(insert_res.task_id)
+            if pending:
+                log_event(
+                    self.logger,
+                    logging.INFO,
+                    "Resuming pending outbox deliveries for replayed message",
+                    task_id=insert_res.task_id,
+                    message_id=message_id,
+                    pending_count=len(pending),
+                )
+                final_status = await self.notifications.deliver_task_outbox(insert_res.task_id)
+                self.database.update_last_message_id(int(chat_id), message_id)  # type: ignore[arg-type]
+                if final_status == TaskStatus.NOTIFIED:
+                    return "notified_replay"
+                if final_status == TaskStatus.PARTIALLY_NOTIFIED:
+                    return "partially_notified_replay"
+                return "notification_failed_replay"
+
+            self.database.update_last_message_id(int(chat_id), message_id)  # type: ignore[arg-type]
+            log_event(
+                self.logger,
+                logging.INFO,
+                "Skipped already-processed message replay (no pending outbox)",
+                task_id=insert_res.task_id,
+                message_id=message_id,
+            )
+            return "already_processed_replay"
+
+        # Genuine duplicate task with a DIFFERENT Telegram message_id
         if insert_res.is_duplicate:
             self.database.record_message_audit(
                 chat_id=safe_chat_id,
@@ -189,17 +247,18 @@ class MessageProcessor:
         log_event(
             self.logger,
             logging.INFO,
-            "New task detected and stored",
+            "New task detected and stored with durable outbox",
             task_id=insert_res.task_id,
             task_number=task.task_number,
             business_name=task.business_name,
             message_id=message_id,
+            outbox_count=len(outbox_entries),
         )
 
-        # 4. Send notification via personal account (independent per-destination status)
-        final_status = await self.notifications.notify_new_task(task, insert_res.task_id)
+        # 4. Deliver durable outbox records independently for each enabled destination
+        final_status = await self.notifications.deliver_task_outbox(insert_res.task_id)
 
-        # Advance cursor ONLY after DB persistence and notification dispatch completed without raising
+        # Advance cursor ONLY after DB persistence and outbox dispatch completed without raising
         self.database.update_last_message_id(int(chat_id), message_id)  # type: ignore[arg-type]
 
         if final_status == TaskStatus.NOTIFIED:
@@ -210,7 +269,7 @@ class MessageProcessor:
 
 
 class LiveCatchupCoordinator:
-    """Buffers live incoming messages during historical catch-up to prevent gaps or cursor races."""
+    """Buffers live incoming messages during historical catch-up to prevent gaps or duplicates."""
 
     def __init__(self, *, processor: MessageProcessor, logger: logging.Logger) -> None:
         self.processor = processor
@@ -253,9 +312,15 @@ class LiveCatchupCoordinator:
                 received_at=received_at,
             )
 
-    async def finish_catchup_and_drain(self) -> int:
-        """Drain buffered live messages in ascending message_id order and switch to live mode."""
+    async def finish_catchup_and_drain(
+        self,
+        *,
+        database: TaskDatabase | None = None,
+        chat_id: int | None = None,
+    ) -> int:
+        """Drain buffered live messages in ascending message_id order, skipping cursor-covered IDs."""
         processed = 0
+        skipped = 0
         while True:
             async with self._state_lock:
                 if not self._buffer:
@@ -269,11 +334,23 @@ class LiveCatchupCoordinator:
                 self._buffer.clear()
 
             for item in batch:
+                item_id = int(item["message_id"])
+                if database is not None and chat_id is not None:
+                    cursor = database.get_last_message_id(chat_id)
+                    if item_id <= cursor:
+                        skipped += 1
+                        continue
                 await self.processor.process_message(**item)
                 processed += 1
 
-        if processed > 0:
-            log_event(self.logger, logging.INFO, "Drained buffered live messages after catch-up", count=processed)
+        if processed > 0 or skipped > 0:
+            log_event(
+                self.logger,
+                logging.INFO,
+                "Drained buffered live messages after catch-up",
+                processed=processed,
+                skipped_already_covered=skipped,
+            )
         return processed
 
 

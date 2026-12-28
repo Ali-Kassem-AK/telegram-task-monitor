@@ -381,6 +381,7 @@ async def run_monitor(settings: Settings) -> int:
                     logger=logger,
                 )
                 coordinator = LiveCatchupCoordinator(processor=processor, logger=logger)
+                recovery_event = asyncio.Event()
 
                 # Register live update handler BEFORE starting historical catch-up so zero messages are lost
                 @client.on(events.NewMessage(chats=[settings.task_group_id]))
@@ -391,9 +392,11 @@ async def run_monitor(settings: Settings) -> int:
                         log_event(
                             logger,
                             logging.ERROR,
-                            "Unhandled error processing message",
+                            "Processing failure; pausing live stream and triggering controlled recovery",
                             error=f"{type(exc).__name__}: {exc}",
+                            halted_on_message_id=processor.halted_on_message_id,
                         )
+                        recovery_event.set()
 
                 # Catch up any messages missed while offline or during restart
                 await recover_missed_messages(
@@ -403,7 +406,10 @@ async def run_monitor(settings: Settings) -> int:
                     processor=processor,
                     logger=logger,
                 )
-                await coordinator.finish_catchup_and_drain()
+                await coordinator.finish_catchup_and_drain(
+                    database=database,
+                    chat_id=settings.task_group_id,
+                )
 
                 retry_task = asyncio.create_task(
                     _retry_queue_loop(stop_event=stop_event, notifications=notifications, logger=logger)
@@ -425,8 +431,9 @@ async def run_monitor(settings: Settings) -> int:
 
                 disconnect_task = asyncio.create_task(client.run_until_disconnected())
                 stop_wait_task = asyncio.create_task(stop_event.wait())
+                recovery_wait_task = asyncio.create_task(recovery_event.wait())
                 done, pending = await asyncio.wait(
-                    {disconnect_task, stop_wait_task},
+                    {disconnect_task, stop_wait_task, recovery_wait_task},
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 for task in pending:
@@ -436,13 +443,22 @@ async def run_monitor(settings: Settings) -> int:
                     break
 
                 client_state["connected"] = False
-                exc = next(iter(done)).exception()
-                log_event(
-                    logger,
-                    logging.WARNING,
-                    "Telegram client disconnected unexpectedly; will reconnect",
-                    error=str(exc) if exc else "disconnected",
-                )
+                if recovery_event.is_set():
+                    log_event(
+                        logger,
+                        logging.WARNING,
+                        "Reconnecting for controlled catch-up recovery from failed message cursor",
+                        cursor=database.get_last_message_id(settings.task_group_id),
+                        halted_on_message_id=processor.halted_on_message_id,
+                    )
+                else:
+                    exc = next(iter(done)).exception()
+                    log_event(
+                        logger,
+                        logging.WARNING,
+                        "Telegram client disconnected unexpectedly; will reconnect",
+                        error=str(exc) if exc else "disconnected",
+                    )
             except PersonalAuthRequiredError as exc:
                 client_state["connected"] = False
                 write_heartbeat(settings.heartbeat_path, status="auth_required", connected=False)
@@ -499,6 +515,20 @@ async def run_monitor(settings: Settings) -> int:
     return exit_code
 
 
+def is_within_operating_window(settings: Settings, *, now: datetime | None = None) -> bool:
+    """Return True if current time is inside the configured operating window (or enforcement is off)."""
+    if not settings.enforce_schedule_window:
+        return True
+    schedule = ScheduleWindow(
+        timezone_name=settings.timezone_name,
+        start_hour=settings.schedule_start_hour,
+        start_minute=settings.schedule_start_minute,
+        end_hour=settings.schedule_end_hour,
+        end_minute=settings.schedule_end_minute,
+    )
+    return schedule.is_within_window(now)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Telegram Task Monitor (Personal MTProto Account)")
     parser.add_argument("--env-file", default=None, help="Optional path to .env file")
@@ -507,6 +537,11 @@ def main(argv: list[str] | None = None) -> int:
         "--dead-letter-report",
         action="store_true",
         help="Print exhausted (DEAD) notification retry entries as JSON",
+    )
+    parser.add_argument(
+        "--check-window",
+        action="store_true",
+        help="Exit 0 if inside operating window (or enforcement disabled), 1 otherwise",
     )
     args = parser.parse_args(argv)
 
@@ -520,6 +555,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_health_check(settings)
     if args.dead_letter_report:
         return run_dead_letter_report(settings)
+    if args.check_window:
+        return 0 if is_within_operating_window(settings) else 1
 
     return asyncio.run(run_monitor(settings))
 

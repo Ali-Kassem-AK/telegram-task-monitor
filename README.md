@@ -236,13 +236,17 @@ sudo systemctl start telegram-monitor.service
 
 ## 9. Reliability, Preflight & Backup Strategy
 
-### Persistent message cursor & catch-up buffering
+### Persistent message cursor, halt-on-failure & catch-up buffering
 - `sync_state` stores `last_message_id` for `TASK_GROUP_ID`.
-- Message processing is **serialized** under an `asyncio.Lock` and the cursor only advances **after** processing and database persistence finish without raising an exception.
-- On connect/reconnect, the live `NewMessage` handler is registered **before** historical catch-up starts. Messages arriving during catch-up are buffered by `LiveCatchupCoordinator`, deduplicated by `message_id`, and drained in ascending order so there are no gaps or cursor races.
+- Message processing is **serialized** under an `asyncio.Lock` and the cursor only advances **after** processing, database persistence, and outbox dispatch finish without raising an exception.
+- If a message raises an exception, `MessageProcessor` **halts** (`ProcessingHaltedError`) so no later message can advance the cursor past the failed message. The daemon triggers a controlled reconnect (`recovery_event`) and resumes historical catch-up from the failed cursor.
+- On connect/reconnect, the live `NewMessage` handler is registered **before** historical catch-up starts. Messages arriving during catch-up are buffered by `LiveCatchupCoordinator`, deduplicated by `message_id`, checked against the persisted cursor (skipping already-processed IDs), and drained in ascending order.
 - On **first run** (when `last_message_id == 0`), the cursor initializes to the latest existing message ID in the group (or `0` if empty) without replaying stale history.
 
-### Notification retry queue & per-destination statuses
+### Durable notification outbox, retry queue & at-least-once semantics
+- New tasks and all pending delivery rows (`task_deliveries` + `notification_queue`) are written inside a **single atomic SQLite transaction** (`insert_task_with_outbox()`).
+- If the process crashes after task insertion but before notifications complete, replaying the **same Telegram message ID** resumes the pending outbox deliveries instead of treating it as a duplicate task. A repeated task with a **different Telegram message ID** is still classified as a genuine `DUPLICATE`.
+- **At-least-once delivery note:** If a network drop occurs *after* Telegram accepts a message but *before* SQLite commits `SENT`, the subsequent retry or replay can deliver that destination's message a second time.
 - `task_deliveries` tracks each destination independently (`NEW_TASK`, `STATUS_GROUP`, `STATUS_CASHIER`). A task's aggregate status in `tasks.processing_status` is:
   - `NOTIFIED` — all enabled destinations succeeded
   - `PARTIALLY_NOTIFIED` — at least one succeeded and at least one failed

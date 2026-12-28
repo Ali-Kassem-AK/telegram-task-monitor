@@ -287,6 +287,138 @@ class TaskDatabase:
                 task_id=None,
             )
 
+    def insert_task_with_outbox(
+        self,
+        task: ParsedTask,
+        outbox_entries: list[tuple[str, str, str]],
+        *,
+        max_attempts: int = 5,
+    ) -> InsertTaskResult:
+        """Atomically persist a new task AND its pending outbox delivery records.
+
+        Each item in outbox_entries is (destination, notification_type, message_text).
+        If the same (chat_id, telegram_message_id) already exists, returns
+        duplicate_reason="same_message_replay" so the caller can resume pending deliveries
+        without treating the replay as a genuine duplicate task.
+        """
+        conn = self._require_conn()
+        now = _utc_now()
+
+        try:
+            with conn:
+                existing_msg = conn.execute(
+                    "SELECT id FROM tasks WHERE chat_id = ? AND telegram_message_id = ?",
+                    (task.chat_id, task.message_id),
+                ).fetchone()
+                if existing_msg is not None:
+                    return InsertTaskResult(
+                        inserted=False,
+                        is_duplicate=True,
+                        duplicate_reason="same_message_replay",
+                        task_id=int(existing_msg["id"]),
+                    )
+
+                existing_task = conn.execute(
+                    "SELECT id FROM tasks WHERE chat_id = ? AND task_number = ? AND maps_url = ?",
+                    (task.chat_id, task.task_number, task.maps_url),
+                ).fetchone()
+                if existing_task is not None:
+                    return InsertTaskResult(
+                        inserted=False,
+                        is_duplicate=True,
+                        duplicate_reason="duplicate_task_number_and_url",
+                        task_id=int(existing_task["id"]),
+                    )
+
+                cursor = conn.execute(
+                    """
+                    INSERT INTO tasks (
+                        telegram_message_id,
+                        chat_id,
+                        administrator_id,
+                        task_number,
+                        business_name,
+                        maps_url,
+                        commission_amount,
+                        deadline_minutes,
+                        deadline_text,
+                        next_task_time,
+                        received_at,
+                        processing_status,
+                        error_info,
+                        raw_text,
+                        created_at,
+                        updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        task.message_id,
+                        task.chat_id,
+                        task.sender_id,
+                        task.task_number,
+                        task.business_name,
+                        task.maps_url,
+                        task.commission_amount,
+                        task.deadline_minutes,
+                        task.deadline_text,
+                        task.next_task_time,
+                        task.received_at,
+                        TaskStatus.DETECTED.value,
+                        None,
+                        task.raw_text,
+                        now,
+                        now,
+                    ),
+                )
+                task_id = int(cursor.lastrowid)
+
+                for destination, notification_type, message_text in outbox_entries:
+                    conn.execute(
+                        """
+                        INSERT INTO task_deliveries (
+                            task_id, destination, notification_type, status, attempts, last_error, updated_at
+                        ) VALUES (?, ?, ?, 'PENDING', 0, NULL, ?)
+                        """,
+                        (task_id, destination, notification_type, now),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO notification_queue (
+                            task_id, destination, notification_type, message_text,
+                            status, attempts, max_attempts, next_retry_at, last_error,
+                            created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, 'PENDING', 0, ?, ?, NULL, ?, ?)
+                        """,
+                        (task_id, destination, notification_type, message_text, max_attempts, now, now, now),
+                    )
+
+                return InsertTaskResult(
+                    inserted=True,
+                    is_duplicate=False,
+                    duplicate_reason=None,
+                    task_id=task_id,
+                )
+        except sqlite3.IntegrityError:
+            return InsertTaskResult(
+                inserted=False,
+                is_duplicate=True,
+                duplicate_reason="integrity_constraint_duplicate",
+                task_id=None,
+            )
+
+    def get_pending_outbox_for_task(self, task_id: int) -> list[dict[str, Any]]:
+        """Return all PENDING notification_queue rows belonging to task_id."""
+        conn = self._require_conn()
+        rows = conn.execute(
+            """
+            SELECT * FROM notification_queue
+            WHERE task_id = ? AND status = 'PENDING'
+            ORDER BY id ASC
+            """,
+            (task_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
     def update_task_status(
         self,
         task_id: int,

@@ -72,11 +72,11 @@ async def test_cursor_does_not_advance_on_processing_failure(tmp_path: Path):
         logger=logger,
     )
 
-    # Simulate DB failure during insert_task
-    def _boom(_task):
+    # Simulate DB failure during atomic insert_task_with_outbox
+    def _boom(_task, _outbox_entries, **_kwargs):
         raise RuntimeError("disk full")
 
-    db.insert_task = _boom  # type: ignore[method-assign]
+    db.insert_task_with_outbox = _boom  # type: ignore[method-assign]
 
     with pytest.raises(RuntimeError, match="disk full"):
         await processor.process_message(
@@ -113,18 +113,18 @@ async def test_concurrent_messages_are_serialized(tmp_path: Path):
     def _tracked_update(chat_id: int, message_id: int) -> None:
         orig_update(chat_id, message_id)
 
-    orig_notify = notifier.notify_new_task
+    orig_deliver = notifier.deliver_task_outbox
 
-    async def _slow_notify(task, task_id):
+    async def _slow_deliver(task_id):
         nonlocal in_flight, max_in_flight
         in_flight += 1
         max_in_flight = max(max_in_flight, in_flight)
         await asyncio.sleep(0.02)
-        res = await orig_notify(task, task_id)
+        res = await orig_deliver(task_id)
         in_flight -= 1
         return res
 
-    notifier.notify_new_task = _slow_notify  # type: ignore[method-assign]
+    notifier.deliver_task_outbox = _slow_deliver  # type: ignore[method-assign]
     db.update_last_message_id = _tracked_update  # type: ignore[method-assign]
 
     await asyncio.gather(

@@ -53,6 +53,26 @@ sudo systemctl enable --now telegram-monitor-start.timer
 sudo systemctl enable --now telegram-monitor-stop.timer
 sudo systemctl enable --now telegram-monitor-backup.timer
 
+echo "==> Checking whether to start the service now..."
+if "${APP_DIR}/venv/bin/python" -m app.main --env-file "${APP_DIR}/.env" --check-window; then
+  SESSION_PATH="$(grep -E '^TELEGRAM_SESSION_PATH=' "${APP_DIR}/.env" | cut -d= -f2- | tr -d '[:space:]')"
+  if [ -n "${SESSION_PATH}" ]; then
+    case "${SESSION_PATH}" in
+      *.session) SESSION_FILE="${SESSION_PATH}" ;;
+      *) SESSION_FILE="${SESSION_PATH}.session" ;;
+    esac
+    if [ -f "${SESSION_FILE}" ]; then
+      echo "==> Inside operating window and authorized session exists; starting service..."
+      sudo systemctl start telegram-monitor.service
+    else
+      echo "==> Session file not found at ${SESSION_FILE}; authorize first with scripts/auth_login.py before starting."
+    fi
+  fi
+else
+  echo "==> Outside 10:00 AM - 8:00 PM Africa/Cairo operating window; not starting now."
+  echo "    The service will start automatically via telegram-monitor-start.timer."
+fi
+
 echo "==> Deployment complete!"
 echo "Check timers with: systemctl list-timers 'telegram-monitor*'"
 echo "If you have not authorized Telethon yet, run:"
