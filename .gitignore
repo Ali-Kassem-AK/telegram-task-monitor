@@ -1,0 +1,36 @@
+# Secrets and credentials - NEVER COMMIT
+.env
+.env.*
+!.env.example
+*.session
+*.session-journal
+*.session-wal
+*.session-shm
+*.pem
+*.key
+
+# Runtime data & databases
+data/
+logs/
+*.db
+*.db-wal
+*.db-shm
+*.log
+heartbeat.json
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

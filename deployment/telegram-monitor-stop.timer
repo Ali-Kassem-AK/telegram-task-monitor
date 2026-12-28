@@ -1,0 +1,10 @@
+[Unit]
+Description=Stop Telegram Task Monitor daily at 8:00 PM Africa/Cairo
+
+[Timer]
+OnCalendar=*-*-* 20:00:00 Africa/Cairo
+Persistent=false
+Unit=telegram-monitor-stop.service
+
+[Install]
+WantedBy=timers.target

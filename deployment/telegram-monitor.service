@@ -1,0 +1,28 @@
+[Unit]
+Description=Telegram Task Monitor (Personal Account MTProto Listener)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/telegram-task-monitor
+EnvironmentFile=/opt/telegram-task-monitor/.env
+ExecStart=/opt/telegram-task-monitor/venv/bin/python -m app.main
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=30
+KillSignal=SIGTERM
+
+# Security hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/ubuntu/.local/share/telegram-task-monitor
+
+[Install]
+WantedBy=multi-user.target

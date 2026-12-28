@@ -1,0 +1,10 @@
+[Unit]
+Description=Start Telegram Task Monitor daily at 10:00 AM Africa/Cairo
+
+[Timer]
+OnCalendar=*-*-* 10:00:00 Africa/Cairo
+Persistent=true
+Unit=telegram-monitor.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,54 @@
+"""One-time interactive personal Telegram authentication script.
+
+Run this manually on your VPS via SSH:
+    /opt/telegram-task-monitor/venv/bin/python scripts/auth_login.py
+
+This script NEVER logs or prints your API hash, OTP, 2FA password, or session contents.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from app.config import ConfigError, load_settings  # noqa: E402
+from app.telegram_client import build_telegram_client  # noqa: E402
+
+
+async def _authorize() -> int:
+    try:
+        settings = load_settings(env_file=PROJECT_ROOT / ".env")
+    except ConfigError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        return 2
+
+    settings.ensure_directories()
+    session_file = settings.session_file_path
+    print(f"Session file will be saved OUTSIDE the repo at: {session_file}")
+
+    client = build_telegram_client(settings)
+    try:
+        await client.start()
+        me = await client.get_me()
+        if getattr(me, "bot", False):
+            print("ERROR: Loaded account is a bot, not a personal account.", file=sys.stderr)
+            return 3
+        print(f"Success! Authorized personal account ID: {me.id} (username: {getattr(me, 'username', None) or 'none'})")
+    finally:
+        await client.disconnect()
+
+    if session_file.exists():
+        os.chmod(session_file, 0o600)
+        print(f"Restricted permissions on session file to 0600: {session_file}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(asyncio.run(_authorize()))

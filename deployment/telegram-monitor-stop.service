@@ -1,0 +1,6 @@
+[Unit]
+Description=Stop Telegram Task Monitor daily at 8:00 PM Africa/Cairo
+
+[Service]
+Type=oneshot
+ExecStart=/bin/systemctl stop telegram-monitor.service
