@@ -240,8 +240,12 @@ sudo systemctl start telegram-monitor.service
 - `sync_state` stores `last_message_id` for `TASK_GROUP_ID`.
 - Message processing is **serialized** under an `asyncio.Lock` and the cursor only advances **after** processing, database persistence, and outbox dispatch finish without raising an exception.
 - If a message raises an exception, `MessageProcessor` **halts** (`ProcessingHaltedError`) so no later message can advance the cursor past the failed message. The daemon triggers a controlled reconnect (`recovery_event`) and resumes historical catch-up from the failed cursor.
-- On connect/reconnect, the live `NewMessage` handler is registered **before** historical catch-up starts. Messages arriving during catch-up are buffered by `LiveCatchupCoordinator`, deduplicated by `message_id`, checked against the persisted cursor (skipping already-processed IDs), and drained in ascending order.
-- On **first run** (when `last_message_id == 0`), the cursor initializes to the latest existing message ID in the group (or `0` if empty) without replaying stale history.
+- On connect/reconnect (`run_connection_bootstrap`), the daemon:
+  1. Safely recovers any stuck `PROCESSING` notification rows (only when no worker holds `_retry_lock`).
+  2. Establishes a consistent starting message watermark **before** registering the live listener (on first run when `last_message_id == 0`, captures the current group tip or `0` if empty).
+  3. Registers the live `NewMessage` handler (buffering live events in `LiveCatchupCoordinator`).
+  4. Runs historical catch-up from that watermark (capturing any messages that arrived during initial startup).
+  5. Drains buffered live messages in ascending order, skipping any ID `<= cursor`.
 
 ### Durable notification outbox, retry queue & at-least-once semantics
 - New tasks and all pending delivery rows (`task_deliveries` + `notification_queue`) are written inside a **single atomic SQLite transaction** (`insert_task_with_outbox()`).
@@ -251,7 +255,7 @@ sudo systemctl start telegram-monitor.service
   - `NOTIFIED` — all enabled destinations succeeded
   - `PARTIALLY_NOTIFIED` — at least one succeeded and at least one failed
   - `NOTIFICATION_FAILED` — all enabled destinations failed
-- Failed sends are persisted in `notification_queue` (surviving restarts), deduplicated for active `(task_id, destination, notification_type)` entries, and retried safely using an `asyncio.Lock` plus atomic SQLite `PROCESSING` claiming (`reset_stuck_processing_retries()` runs on startup).
+- Failed sends are persisted in `notification_queue` (surviving restarts), deduplicated for active `(task_id, destination, notification_type)` entries, and retried safely using an `asyncio.Lock` plus atomic SQLite `PROCESSING` claiming. Stuck `PROCESSING` rows are safely recovered on both application startup and controlled reconnects via `recover_stuck_processing_retries()`, which never resets rows while another worker is actively sending.
 - Exhausted retries move to `DEAD`, log a `CRITICAL` event, send a best-effort owner alert (unless the dead destination is the owner alert chat itself), and can be inspected with:
   ```bash
   /opt/telegram-task-monitor/venv/bin/python -m app.main --dead-letter-report

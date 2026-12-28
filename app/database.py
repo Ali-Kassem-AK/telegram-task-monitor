@@ -549,18 +549,34 @@ class TaskDatabase:
             )
             return int(cursor.lastrowid)
 
-    def reset_stuck_processing_retries(self) -> int:
-        """Reset rows left in PROCESSING state after an abrupt crash/restart back to PENDING."""
+    def reset_stuck_processing_retries(self, *, min_age_seconds: int = 0) -> int:
+        """Reset rows left in PROCESSING state back to PENDING.
+
+        When min_age_seconds > 0, only rows whose updated_at is older than the cutoff
+        are reset so recently claimed rows being actively sent are never disturbed.
+        """
         conn = self._require_conn()
+        now = _utc_now()
         with conn:
-            cursor = conn.execute(
-                """
-                UPDATE notification_queue
-                SET status = 'PENDING', updated_at = ?
-                WHERE status = 'PROCESSING'
-                """,
-                (_utc_now(),),
-            )
+            if min_age_seconds > 0:
+                cutoff = (datetime.now(timezone.utc) - timedelta(seconds=min_age_seconds)).isoformat()
+                cursor = conn.execute(
+                    """
+                    UPDATE notification_queue
+                    SET status = 'PENDING', updated_at = ?
+                    WHERE status = 'PROCESSING' AND updated_at <= ?
+                    """,
+                    (now, cutoff),
+                )
+            else:
+                cursor = conn.execute(
+                    """
+                    UPDATE notification_queue
+                    SET status = 'PENDING', updated_at = ?
+                    WHERE status = 'PROCESSING'
+                    """,
+                    (now,),
+                )
             return int(cursor.rowcount)
 
     def claim_notification_retry(self, queue_id: int) -> bool:

@@ -168,21 +168,25 @@ async def recover_missed_messages(
     database: TaskDatabase,
     processor: MessageProcessor,
     logger: logging.Logger,
+    start_cursor: int | None = None,
 ) -> int:
-    """Fetch and process messages missed since the persisted last_message_id cursor.
+    """Fetch and process messages missed since the starting message watermark.
 
     Messages are processed strictly in ascending ID order. If a message raises an
     exception, catch-up stops immediately without advancing past the failing message.
     """
-    last_id = database.get_last_message_id(settings.task_group_id)
-    if last_id <= 0:
-        await initialize_cursor_if_unset(
-            client=client,
-            settings=settings,
-            database=database,
-            logger=logger,
-        )
-        return 0
+    if start_cursor is None:
+        last_id = database.get_last_message_id(settings.task_group_id)
+        if last_id <= 0:
+            await initialize_cursor_if_unset(
+                client=client,
+                settings=settings,
+                database=database,
+                logger=logger,
+            )
+            return 0
+    else:
+        last_id = start_cursor
 
     recovered = 0
     async for msg in client.iter_messages(settings.task_group_id, min_id=last_id, reverse=True):
@@ -211,6 +215,64 @@ async def recover_missed_messages(
         recovered_count=recovered,
     )
     return recovered
+
+
+async def run_connection_bootstrap(
+    *,
+    client: Any,
+    settings: Settings,
+    database: TaskDatabase,
+    notifications: NotificationService,
+    processor: MessageProcessor,
+    coordinator: LiveCatchupCoordinator,
+    register_live_handler: Any,
+    logger: logging.Logger,
+) -> dict[str, int]:
+    """Run the ordered connect/reconnect bootstrap sequence safely without gaps or skipped retries.
+
+    Order:
+    1. Safely recover any stuck PROCESSING notification retries (only while no worker holds the retry lock).
+    2. Establish a consistent starting message watermark BEFORE registering the live listener.
+    3. Register the live update handler (buffering events while catch-up runs).
+    4. Catch up all messages newer than the established watermark.
+    5. Drain buffered live events in ascending order, skipping already-covered message IDs.
+    """
+    recovered_stuck = await notifications.recover_stuck_processing_retries()
+    if recovered_stuck > 0:
+        log_event(
+            logger,
+            logging.WARNING,
+            "Recovered stuck PROCESSING notification retries on connect/reconnect",
+            count=recovered_stuck,
+        )
+
+    watermark_id = await initialize_cursor_if_unset(
+        client=client,
+        settings=settings,
+        database=database,
+        logger=logger,
+    )
+
+    register_live_handler(coordinator)
+
+    recovered_messages = await recover_missed_messages(
+        client=client,
+        settings=settings,
+        database=database,
+        processor=processor,
+        logger=logger,
+        start_cursor=watermark_id,
+    )
+    drained_messages = await coordinator.finish_catchup_and_drain(
+        database=database,
+        chat_id=settings.task_group_id,
+    )
+    return {
+        "recovered_stuck_retries": recovered_stuck,
+        "watermark_id": watermark_id,
+        "recovered_messages": recovered_messages,
+        "drained_messages": drained_messages,
+    }
 
 
 async def _heartbeat_loop(
@@ -383,32 +445,30 @@ async def run_monitor(settings: Settings) -> int:
                 coordinator = LiveCatchupCoordinator(processor=processor, logger=logger)
                 recovery_event = asyncio.Event()
 
-                # Register live update handler BEFORE starting historical catch-up so zero messages are lost
-                @client.on(events.NewMessage(chats=[settings.task_group_id]))
-                async def _on_new_message(event: events.NewMessage.Event) -> None:
-                    try:
-                        await handle_telethon_event(event, coordinator)
-                    except Exception as exc:
-                        log_event(
-                            logger,
-                            logging.ERROR,
-                            "Processing failure; pausing live stream and triggering controlled recovery",
-                            error=f"{type(exc).__name__}: {exc}",
-                            halted_on_message_id=processor.halted_on_message_id,
-                        )
-                        recovery_event.set()
+                def _register_live_handler(coord: LiveCatchupCoordinator) -> None:
+                    @client.on(events.NewMessage(chats=[settings.task_group_id]))
+                    async def _on_new_message(event: events.NewMessage.Event) -> None:
+                        try:
+                            await handle_telethon_event(event, coord)
+                        except Exception as exc:
+                            log_event(
+                                logger,
+                                logging.ERROR,
+                                "Processing failure; pausing live stream and triggering controlled recovery",
+                                error=f"{type(exc).__name__}: {exc}",
+                                halted_on_message_id=processor.halted_on_message_id,
+                            )
+                            recovery_event.set()
 
-                # Catch up any messages missed while offline or during restart
-                await recover_missed_messages(
+                await run_connection_bootstrap(
                     client=client,
                     settings=settings,
                     database=database,
+                    notifications=notifications,
                     processor=processor,
+                    coordinator=coordinator,
+                    register_live_handler=_register_live_handler,
                     logger=logger,
-                )
-                await coordinator.finish_catchup_and_drain(
-                    database=database,
-                    chat_id=settings.task_group_id,
                 )
 
                 retry_task = asyncio.create_task(

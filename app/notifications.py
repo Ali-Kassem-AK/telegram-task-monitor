@@ -312,6 +312,13 @@ class NotificationService:
 
         return self.database.refresh_task_delivery_status(task_id)
 
+    async def recover_stuck_processing_retries(self, *, min_age_seconds: int = 0) -> int:
+        """Safely recover stuck PROCESSING rows only when no worker is actively sending."""
+        if self._retry_lock.locked():
+            return 0
+        async with self._retry_lock:
+            return self.database.reset_stuck_processing_retries(min_age_seconds=min_age_seconds)
+
     async def process_retry_queue(self, limit: int = 20) -> int:
         """Retry due failed notifications safely without concurrent duplicate sends."""
         if self._retry_lock.locked():
