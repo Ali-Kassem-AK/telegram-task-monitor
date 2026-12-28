@@ -105,6 +105,9 @@ class Settings:
     max_heartbeat_age_seconds: int
 
     allow_session_inside_repo: bool = False
+    require_notification_chat: bool = True
+    require_group_status_destination: bool = False
+    require_cashier_destination: bool = False
 
     @property
     def timezone(self) -> ZoneInfo:
@@ -117,7 +120,7 @@ class Settings:
         return Path(raw if raw.endswith(".session") else f"{raw}.session")
 
     def validate_security(self) -> None:
-        """Enforce security invariants before connecting to Telegram."""
+        """Enforce security and mandatory destination configuration invariants before connecting."""
         if not self.allow_session_inside_repo and _is_within_directory(self.session_file_path, PROJECT_ROOT):
             raise ConfigError(
                 "TELEGRAM_SESSION_PATH must be stored OUTSIDE the project repository "
@@ -127,13 +130,31 @@ class Settings:
             raise ConfigError("TASK_GROUP_ID cannot be 0.")
         if self.admin_user_id <= 0:
             raise ConfigError("ADMIN_USER_ID must be a positive Telegram numeric user ID.")
-        if self.enable_group_status_notifications and self.group_status_chat_id is None:
+        if self.require_notification_chat and (
+            self.notification_chat_id is None or str(self.notification_chat_id).strip() == ""
+        ):
             raise ConfigError(
-                "GROUP_STATUS_CHAT_ID must be set when ENABLE_GROUP_STATUS_NOTIFICATIONS=true."
+                "NOTIFICATION_CHAT_ID must be set when REQUIRE_NOTIFICATION_CHAT=true."
             )
-        if self.enable_cashier_notifications and self.cashier_chat_id is None:
+        if self.require_group_status_destination and not self.enable_group_status_notifications:
             raise ConfigError(
-                "CASHIER_CHAT_ID must be set when ENABLE_CASHIER_NOTIFICATIONS=true."
+                "ENABLE_GROUP_STATUS_NOTIFICATIONS must be true when REQUIRE_GROUP_STATUS_DESTINATION=true."
+            )
+        if (self.enable_group_status_notifications or self.require_group_status_destination) and (
+            self.group_status_chat_id is None
+        ):
+            raise ConfigError(
+                "GROUP_STATUS_CHAT_ID must be set when group status notifications are enabled or required."
+            )
+        if self.require_cashier_destination and not self.enable_cashier_notifications:
+            raise ConfigError(
+                "ENABLE_CASHIER_NOTIFICATIONS must be true when REQUIRE_CASHIER_DESTINATION=true."
+            )
+        if (self.enable_cashier_notifications or self.require_cashier_destination) and (
+            self.cashier_chat_id is None
+        ):
+            raise ConfigError(
+                "CASHIER_CHAT_ID must be set when cashier notifications are enabled or required."
             )
 
     def ensure_directories(self) -> None:
@@ -249,6 +270,15 @@ def load_settings(env_file: Path | str | None = None, *, load_dotenv_file: bool 
         ),
         allow_session_inside_repo=_parse_bool(
             "ALLOW_SESSION_INSIDE_REPO", os.getenv("ALLOW_SESSION_INSIDE_REPO"), False
+        ),
+        require_notification_chat=_parse_bool(
+            "REQUIRE_NOTIFICATION_CHAT", os.getenv("REQUIRE_NOTIFICATION_CHAT"), True
+        ),
+        require_group_status_destination=_parse_bool(
+            "REQUIRE_GROUP_STATUS_DESTINATION", os.getenv("REQUIRE_GROUP_STATUS_DESTINATION"), False
+        ),
+        require_cashier_destination=_parse_bool(
+            "REQUIRE_CASHIER_DESTINATION", os.getenv("REQUIRE_CASHIER_DESTINATION"), False
         ),
     )
     settings.validate_security()

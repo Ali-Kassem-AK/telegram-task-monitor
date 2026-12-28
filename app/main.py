@@ -26,18 +26,28 @@ from app.telegram_client import (
     build_telegram_client,
     compute_backoff_delay,
     ensure_personal_session_authorized,
+    get_failed_required_destinations,
     verify_destinations,
 )
 
 
-def write_heartbeat(heartbeat_path: Path, *, status: str, connected: bool, user_id: int | None = None) -> None:
+def write_heartbeat(
+    heartbeat_path: Path,
+    *,
+    status: str,
+    connected: bool,
+    user_id: int | None = None,
+    failed_destinations: list[str] | None = None,
+) -> None:
     """Atomically write the heartbeat file used by health checks."""
-    payload = {
+    payload: dict[str, Any] = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "status": status,
         "connected": connected,
         "user_id": user_id,
     }
+    if failed_destinations:
+        payload["failed_destinations"] = list(failed_destinations)
     heartbeat_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = heartbeat_path.with_suffix(".tmp")
     tmp_path.write_text(json.dumps(payload), encoding="utf-8")
@@ -48,7 +58,7 @@ def run_health_check(settings: Settings, *, now: datetime | None = None) -> int:
     """Verify SQLite integrity and heartbeat state, accounting for scheduled off-hours.
 
     Returns 0 when healthy (including expected scheduled shutdown outside Cairo working hours),
-    and 1 when unhealthy (auth required, unexpected disconnection, stale heartbeat, or DB error).
+    and 1 when unhealthy (auth required, preflight failed, unexpected disconnection, stale heartbeat, or DB error).
     """
     errors: list[str] = []
     state = "unknown"
@@ -94,6 +104,11 @@ def run_health_check(settings: Settings, *, now: datetime | None = None) -> int:
             if hb_status == "auth_required":
                 state = "auth_required"
                 errors.append("Personal Telegram authorization is required (status=auth_required)")
+            elif hb_status == "preflight_failed":
+                state = "preflight_failed"
+                failed = data.get("failed_destinations") or []
+                detail = f": {', '.join(str(x) for x in failed)}" if failed else ""
+                errors.append(f"Mandatory Telegram destination preflight failed{detail}")
             elif not in_window and hb_status == "stopped":
                 state = "scheduled_off_hours"
             elif not in_window and not hb_connected:
@@ -417,16 +432,29 @@ async def run_monitor(settings: Settings) -> int:
 
                 # Preflight check on all configured Telegram destinations
                 required_ok, preflight = await verify_destinations(client, settings, logger)
+                failed_required = get_failed_required_destinations(preflight)
                 log_event(
                     logger,
                     logging.INFO if required_ok else logging.CRITICAL,
                     "Destination preflight results",
                     required_ok=required_ok,
+                    failed_required_destinations=failed_required,
                     results=preflight,
                 )
                 if not required_ok:
                     client_state["connected"] = False
-                    write_heartbeat(settings.heartbeat_path, status="preflight_failed", connected=False)
+                    write_heartbeat(
+                        settings.heartbeat_path,
+                        status="preflight_failed",
+                        connected=False,
+                        user_id=int(user_info["user_id"]),
+                        failed_destinations=failed_required,
+                    )
+                    print(
+                        "ERROR: Mandatory Telegram destination verification failed for: "
+                        + ", ".join(failed_required),
+                        file=sys.stderr,
+                    )
                     exit_code = 4
                     break
 

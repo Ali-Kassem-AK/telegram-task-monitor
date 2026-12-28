@@ -261,16 +261,19 @@ sudo systemctl start telegram-monitor.service
   /opt/telegram-task-monitor/venv/bin/python -m app.main --dead-letter-report
   ```
 
-### Destination preflight checks & exit codes
-Both `scripts/auth_login.py` and daemon startup call `verify_destinations()`:
-- **Required destinations:** `TASK_GROUP_ID`, `NOTIFICATION_CHAT_ID` — failure stops with exit code **`4`**.
-- **Optional (enabled reporting) destinations:** `GROUP_STATUS_CHAT_ID` (when `ENABLE_GROUP_STATUS_NOTIFICATIONS=true`), `CASHIER_CHAT_ID` (when `ENABLE_CASHIER_NOTIFICATIONS=true`) — verified and logged as warnings if unreachable.
+### Destination preflight checks, permissions & exit codes
+Both `scripts/auth_login.py` and daemon startup call `verify_destinations()` and enforce explicit required/optional tiers:
+- **Source task group (`TASK_GROUP_ID`) — ALWAYS required (`read`):** resolves entity, verifies active membership (`left`/`kicked`/`deactivated`) and `get_permissions(..., "me")` when available, and performs a lightweight 1-message read probe (`iter_messages(..., limit=1)`).
+- **Personal notification chat (`NOTIFICATION_CHAT_ID`) — required by default (`REQUIRE_NOTIFICATION_CHAT=true`, `send`):** `"me"` / Saved Messages is verified as self; groups/channels are checked via `get_permissions()` and `default_banned_rights`; private user chats are checked for entity resolution and `deleted` status.
+- **Group status destination (`GROUP_STATUS_CHAT_ID`) & Cashier destination (`CASHIER_CHAT_ID`) — optional by default, explicitly configurable as mandatory** via `REQUIRE_GROUP_STATUS_DESTINATION=true` and `REQUIRE_CASHIER_DESTINATION=true` (each requires its corresponding `ENABLE_*` flag and chat ID to be set).
+- **Honest send-permission reporting:** `get_input_entity()` success is **never** treated as proof of send permission. For **groups/supergroups/channels**, Telethon's `get_permissions()`, `default_banned_rights`, and broadcast `post_messages` rights are checked. For **private user conversations** where Telegram does not expose definitive send permissions without sending a message (e.g., user blocks or privacy restrictions), preflight reports `status="ok_unverified_send"` (`permission_status="unverified_private_chat"`) and **never sends unsolicited test messages**.
+- If any **mandatory** destination fails resolution or permission checks, startup and `scripts/auth_login.py` stop with exit code **`4`**, identify the exact failed destination(s), and record `status="preflight_failed"` + `failed_destinations` in `heartbeat.json` (which `--health-check` always reports as unhealthy).
 
 Daemon exit codes:
 - `0` — clean shutdown (or outside `10:00–20:00 Africa/Cairo` operating window)
-- `2` — invalid configuration or SQLite integrity failure
+- `2` — invalid or missing mandatory configuration, or SQLite integrity failure
 - `3` — personal Telegram session missing, unauthorized, insecure permissions, or belongs to a bot (`auth_required`)
-- `4` — required Telegram destination failed preflight (`preflight_failed`)
+- `4` — one or more mandatory Telegram destinations failed resolution or permission verification (`preflight_failed`)
 
 ### Boot behavior & daily SQLite backups
 - `telegram-monitor.service` is enabled at boot so a **daytime VPS reboot** immediately resumes monitoring; an off-hours reboot checks Cairo time and exits `0` cleanly.

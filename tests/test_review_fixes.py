@@ -251,9 +251,15 @@ async def test_verify_destinations_refreshes_dialogs_once(tmp_path: Path):
     required_ok, results = await verify_destinations(_FakeClient(), settings, logging.getLogger("test_preflight"))
     assert required_ok is True
     assert calls["dialogs"] == 1
-    assert results["TASK_GROUP_ID"] == {"tier": "required", "status": "ok"}
-    assert results["NOTIFICATION_CHAT_ID"] == {"tier": "required", "status": "ok"}
-    assert results["CASHIER_CHAT_ID"] == {"tier": "optional", "status": "ok"}
+    assert results["TASK_GROUP_ID"]["tier"] == "required"
+    assert results["TASK_GROUP_ID"]["entity_resolved"] is True
+    assert results["TASK_GROUP_ID"]["permission_status"] == "unverified"
+    assert results["NOTIFICATION_CHAT_ID"]["tier"] == "required"
+    assert results["NOTIFICATION_CHAT_ID"]["entity_resolved"] is True
+    assert results["NOTIFICATION_CHAT_ID"]["permission_status"] == "unverified_private_chat"
+    assert results["CASHIER_CHAT_ID"]["tier"] == "optional"
+    assert results["CASHIER_CHAT_ID"]["entity_resolved"] is True
+    assert results["CASHIER_CHAT_ID"]["permission_status"] == "unverified_private_chat"
 
 
 def test_health_check_off_hours_and_auth_required(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
